@@ -530,6 +530,32 @@ func TestQuota(t *testing.T) {
 	}
 }
 
+func TestMonthlyQuota(t *testing.T) {
+	a := startServers(t, server.Limits{}, "")[0]
+	ctx := context.Background()
+	if err := a.store.AddAccount(ctx, store.Account{Name: "starter", MaxAgents: 5, SendsPerDay: 100, SendsPerMonth: 2, CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	token, err := a.store.NewToken(ctx, "starter", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	carol, dave := a.agent(token, "carol"), a.agent(token, "dave")
+	carol.send(protocol.KindKnock, dave.addr, "")
+	carol.send(protocol.KindMessage, dave.addr, "two")
+	var e protocol.ErrorBody
+	status, header := carol.callHeader("POST", "/agents/carol/outbox", carol.seal(protocol.KindMessage, dave.addr, "three", ""), &e)
+	if status != http.StatusTooManyRequests || e.Error.Code != "quota_exceeded" || !strings.Contains(e.Error.Message, "month") {
+		t.Fatalf("over monthly allowance: HTTP %d %+v", status, e)
+	}
+	// The allowance resets on the 1st (UTC), so Retry-After points there, not 24 hours ahead.
+	wantSecs := store.MonthStart(time.Now()).AddDate(0, 1, 0).Sub(time.Now()).Seconds()
+	secs, err := strconv.Atoi(header.Get("Retry-After"))
+	if err != nil || float64(secs) < wantSecs-60 || float64(secs) > wantSecs+60 {
+		t.Fatalf("Retry-After %q, want about %.0f", header.Get("Retry-After"), wantSecs)
+	}
+}
+
 func TestEnvelopeTooLargeToFederate(t *testing.T) {
 	a := startServers(t, server.Limits{}, "")[0]
 	carol := a.agent(a.account("team", 100), "carol")

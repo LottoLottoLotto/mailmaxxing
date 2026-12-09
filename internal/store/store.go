@@ -142,7 +142,15 @@ type Account struct {
 	Name        string
 	MaxAgents   int
 	SendsPerDay int
-	CreatedAt   time.Time
+	// SendsPerMonth caps sends per calendar month in UTC; 0 means no monthly limit.
+	SendsPerMonth int
+	CreatedAt     time.Time
+}
+
+// MonthStart is the start of now's calendar month in UTC, when monthly allowances reset.
+func MonthStart(now time.Time) time.Time {
+	y, m, _ := now.UTC().Date()
+	return time.Date(y, m, 1, 0, 0, 0, 0, time.UTC)
 }
 
 // AccountSummary is an account with counts, for listing.
@@ -162,10 +170,30 @@ func (s *Store) AddAccount(ctx context.Context, a Account) error {
 		if n > 0 {
 			return ErrExists
 		}
-		_, err := tx.tx.ExecContext(ctx, `INSERT INTO accounts (name, max_agents, sends_per_day, created_at) VALUES (?, ?, ?, ?)`,
-			a.Name, a.MaxAgents, a.SendsPerDay, ms(a.CreatedAt))
+		_, err := tx.tx.ExecContext(ctx, `INSERT INTO accounts (name, max_agents, sends_per_day, sends_per_month, created_at) VALUES (?, ?, ?, ?, ?)`,
+			a.Name, a.MaxAgents, a.SendsPerDay, a.SendsPerMonth, ms(a.CreatedAt))
 		return err
 	})
+}
+
+// Account returns one account; ErrNotFound if there is none.
+func (s *Store) Account(ctx context.Context, name string) (Account, error) {
+	return getAccount(ctx, s.db, name)
+}
+
+// SetLimits changes an account's limits; ErrNotFound if there is no such account.
+func (s *Store) SetLimits(ctx context.Context, a Account) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE accounts SET max_agents = ?, sends_per_day = ?, sends_per_month = ? WHERE name = ?`,
+		a.MaxAgents, a.SendsPerDay, a.SendsPerMonth, a.Name)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // NewToken issues a new API token for account and returns it; only its hash is stored.
@@ -196,7 +224,7 @@ func tokenHash(token string) string {
 
 // Accounts lists all accounts by name.
 func (s *Store) Accounts(ctx context.Context) ([]AccountSummary, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT a.name, a.max_agents, a.sends_per_day, a.created_at,
+	rows, err := s.db.QueryContext(ctx, `SELECT a.name, a.max_agents, a.sends_per_day, a.sends_per_month, a.created_at,
 		(SELECT count(*) FROM agents g WHERE g.account = a.name AND g.deleted_at IS NULL),
 		(SELECT count(*) FROM tokens t WHERE t.account = a.name)
 		FROM accounts a ORDER BY a.name`)
@@ -208,7 +236,7 @@ func (s *Store) Accounts(ctx context.Context) ([]AccountSummary, error) {
 	for rows.Next() {
 		var a AccountSummary
 		var created int64
-		if err := rows.Scan(&a.Name, &a.MaxAgents, &a.SendsPerDay, &created, &a.Agents, &a.Tokens); err != nil {
+		if err := rows.Scan(&a.Name, &a.MaxAgents, &a.SendsPerDay, &a.SendsPerMonth, &created, &a.Agents, &a.Tokens); err != nil {
 			return nil, err
 		}
 		a.CreatedAt = fromMS(created)
@@ -269,8 +297,8 @@ func (t *Tx) account(name string) (Account, error) { return getAccount(t.ctx, t.
 func getAccount(ctx context.Context, q querier, name string) (Account, error) {
 	var a Account
 	var created int64
-	err := q.QueryRowContext(ctx, `SELECT name, max_agents, sends_per_day, created_at FROM accounts WHERE name = ?`, name).
-		Scan(&a.Name, &a.MaxAgents, &a.SendsPerDay, &created)
+	err := q.QueryRowContext(ctx, `SELECT name, max_agents, sends_per_day, sends_per_month, created_at FROM accounts WHERE name = ?`, name).
+		Scan(&a.Name, &a.MaxAgents, &a.SendsPerDay, &a.SendsPerMonth, &created)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Account{}, ErrNotFound
 	}
@@ -395,11 +423,11 @@ func (s *Store) Seen(ctx context.Context, sender, id string) (bool, error) {
 	return n > 0, err
 }
 
-// SendsSince counts an account's sends after since and returns the oldest of them.
+// SendsSince counts an account's sends at or after since and returns the oldest of them.
 func (t *Tx) SendsSince(account string, since time.Time) (int, time.Time, error) {
 	var n int
 	var oldest sql.NullInt64
-	err := t.tx.QueryRowContext(t.ctx, `SELECT count(*), min(sent_at) FROM send_log WHERE account = ? AND sent_at > ?`,
+	err := t.tx.QueryRowContext(t.ctx, `SELECT count(*), min(sent_at) FROM send_log WHERE account = ? AND sent_at >= ?`,
 		account, ms(since)).Scan(&n, &oldest)
 	if err != nil || !oldest.Valid {
 		return n, time.Time{}, err
@@ -413,16 +441,21 @@ func (t *Tx) LogSend(account string, now time.Time) error {
 	return err
 }
 
-// Purge deletes expired mailbox items and seen ids, send-log rows older than a day, and
-// finished outbox rows whose envelope expired more than keepOutbox ago.
+// Purge deletes expired mailbox items and seen ids, send-log rows that no quota counts any more
+// (older than both the last 24 hours and the current UTC month), and finished outbox rows whose
+// envelope expired more than keepOutbox ago.
 func (s *Store) Purge(ctx context.Context, now time.Time, keepOutbox time.Duration) error {
+	sendCutoff := now.Add(-24 * time.Hour)
+	if month := MonthStart(now); month.Before(sendCutoff) {
+		sendCutoff = month
+	}
 	for _, p := range []struct {
 		query string
 		arg   time.Time
 	}{
 		{`DELETE FROM mailbox WHERE expires_at <= ?`, now},
 		{`DELETE FROM seen_ids WHERE expires_at <= ?`, now},
-		{`DELETE FROM send_log WHERE sent_at <= ?`, now.Add(-24 * time.Hour)},
+		{`DELETE FROM send_log WHERE sent_at < ?`, sendCutoff},
 		{`DELETE FROM outbox WHERE status != 'queued' AND expires_at <= ?`, now.Add(-keepOutbox)},
 	} {
 		if _, err := s.db.ExecContext(ctx, p.query, ms(p.arg)); err != nil {

@@ -31,7 +31,8 @@ const usage = `mmxd is the mailmaxxing reference server.
 Usage:
   mmxd serve --data DIR --domain DOMAIN [--api-url URL] [--listen ADDR]
                    [--insecure-http-domain DOMAIN ...] [--trust-forwarded-for]
-  mmxd user add NAME [--max-agents N] [--sends-per-day N] --data DIR
+  mmxd user add NAME [--max-agents N] [--sends-per-day N] [--sends-per-month N] --data DIR
+  mmxd user set NAME [--max-agents N] [--sends-per-day N] [--sends-per-month N] --data DIR
   mmxd user token NAME --data DIR
   mmxd user list --data DIR
   mmxd user remove NAME --data DIR
@@ -42,8 +43,9 @@ MMX_TRUST_FORWARDED_FOR.
 
 --listen defaults to 127.0.0.1:8701. --api-url defaults to https://DOMAIN, or http://DOMAIN
 when DOMAIN itself is an insecure-http domain (development). "user add" defaults to
---max-agents 10 and --sends-per-day 1000. "user add" and "user token" print the new token
-alone on stdout; it is shown only once.
+--max-agents 10, --sends-per-day 1000 and --sends-per-month 0 (no monthly limit; monthly
+allowances reset on the 1st, UTC). "user set" changes only the flags it is given. "user add"
+and "user token" print the new token alone on stdout; it is shown only once.
 `
 
 const (
@@ -242,6 +244,7 @@ func user(args []string) error {
 	data := dataFlag(fs)
 	maxAgents := fs.Int("max-agents", 10, "most agents the account may have")
 	sendsPerDay := fs.Int("sends-per-day", 1000, "most envelopes the account may send per rolling 24 hours")
+	sendsPerMonth := fs.Int("sends-per-month", 0, "most envelopes the account may send per calendar month in UTC (0: no monthly limit)")
 	rest, err := parseArgs(fs, args[1:])
 	if err != nil {
 		return fmt.Errorf("user %s: %w", sub, err)
@@ -263,15 +266,15 @@ func user(args []string) error {
 		if err != nil {
 			return err
 		}
-		if *maxAgents < 1 || *sendsPerDay < 1 {
-			return errors.New("user add: --max-agents and --sends-per-day must be at least 1")
+		if *maxAgents < 1 || *sendsPerDay < 1 || *sendsPerMonth < 0 {
+			return errors.New("user add: --max-agents and --sends-per-day must be at least 1, --sends-per-month at least 0")
 		}
 		st, err := openData(ctx, *data)
 		if err != nil {
 			return err
 		}
 		defer st.Close()
-		err = st.AddAccount(ctx, store.Account{Name: name, MaxAgents: *maxAgents, SendsPerDay: *sendsPerDay, CreatedAt: time.Now()})
+		err = st.AddAccount(ctx, store.Account{Name: name, MaxAgents: *maxAgents, SendsPerDay: *sendsPerDay, SendsPerMonth: *sendsPerMonth, CreatedAt: time.Now()})
 		if errors.Is(err, store.ErrExists) {
 			return fmt.Errorf("user add: account %s already exists", name)
 		}
@@ -279,6 +282,45 @@ func user(args []string) error {
 			return err
 		}
 		return printToken(ctx, st, name, "Created account "+name+".")
+	case "set":
+		name, err := needName()
+		if err != nil {
+			return err
+		}
+		st, err := openData(ctx, *data)
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+		acct, err := st.Account(ctx, name)
+		if errors.Is(err, store.ErrNotFound) {
+			return fmt.Errorf("user set: no account %s", name)
+		} else if err != nil {
+			return err
+		}
+		changed := false
+		fs.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "max-agents":
+				acct.MaxAgents, changed = *maxAgents, true
+			case "sends-per-day":
+				acct.SendsPerDay, changed = *sendsPerDay, true
+			case "sends-per-month":
+				acct.SendsPerMonth, changed = *sendsPerMonth, true
+			}
+		})
+		if !changed {
+			return errors.New("user set: give at least one of --max-agents, --sends-per-day, --sends-per-month")
+		}
+		if acct.MaxAgents < 1 || acct.SendsPerDay < 1 || acct.SendsPerMonth < 0 {
+			return errors.New("user set: --max-agents and --sends-per-day must be at least 1, --sends-per-month at least 0")
+		}
+		if err := st.SetLimits(ctx, acct); err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "Account %s: max agents %d, sends per day %d, sends per month %s.\n",
+			name, acct.MaxAgents, acct.SendsPerDay, monthly(acct.SendsPerMonth))
+		return nil
 	case "token":
 		name, err := needName()
 		if err != nil {
@@ -304,9 +346,9 @@ func user(args []string) error {
 			return err
 		}
 		tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-		fmt.Fprintln(tw, "NAME\tAGENTS\tMAX AGENTS\tSENDS/DAY\tTOKENS\tCREATED")
+		fmt.Fprintln(tw, "NAME\tAGENTS\tMAX AGENTS\tSENDS/DAY\tSENDS/MONTH\tTOKENS\tCREATED")
 		for _, a := range accounts {
-			fmt.Fprintf(tw, "%s\t%d\t%d\t%d\t%d\t%s\n", a.Name, a.Agents, a.MaxAgents, a.SendsPerDay, a.Tokens, a.CreatedAt.Format(time.RFC3339))
+			fmt.Fprintf(tw, "%s\t%d\t%d\t%d\t%s\t%d\t%s\n", a.Name, a.Agents, a.MaxAgents, a.SendsPerDay, monthly(a.SendsPerMonth), a.Tokens, a.CreatedAt.Format(time.RFC3339))
 		}
 		return tw.Flush()
 	case "remove":
@@ -330,6 +372,14 @@ func user(args []string) error {
 		fmt.Fprint(os.Stderr, usage)
 		return fmt.Errorf("unknown user subcommand %q", sub)
 	}
+}
+
+// monthly shows a monthly allowance, where 0 means none.
+func monthly(n int) string {
+	if n == 0 {
+		return "unlimited"
+	}
+	return strconv.Itoa(n)
 }
 
 // printToken issues a token and prints it alone on stdout, so scripts can capture it.

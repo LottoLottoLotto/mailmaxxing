@@ -123,3 +123,52 @@ func TestSeenAndPurge(t *testing.T) {
 		t.Fatalf("expired id still seen: %v %v", seen, err)
 	}
 }
+
+// The send log must keep what the monthly allowance still counts, even past 24 hours.
+func TestPurgeKeepsSendsTheQuotasCount(t *testing.T) {
+	st, _ := openTest(t)
+	ctx := context.Background()
+	if err := st.AddAccount(ctx, Account{Name: "acme", MaxAgents: 1, SendsPerDay: 10, SendsPerMonth: 100, CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	at := func(s string) time.Time {
+		v, err := time.Parse(time.RFC3339, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	for _, s := range []string{"2026-11-30T23:00:00Z", "2026-12-01T00:00:00Z", "2026-12-05T10:00:00Z"} {
+		if err := st.Update(ctx, func(tx *Tx) error { return tx.LogSend("acme", at(s)) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	count := func(since time.Time) int {
+		var n int
+		if err := st.Update(ctx, func(tx *Tx) error {
+			var err error
+			n, _, err = tx.SendsSince("acme", since)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	// Early on Dec 1 the November send is still inside the last 24 hours.
+	if err := st.Purge(ctx, at("2026-12-01T05:00:00Z"), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(at("2026-11-01T00:00:00Z")); n != 3 {
+		t.Fatalf("after purge on Dec 1: %d sends kept, want 3", n)
+	}
+	// On Dec 20 only December's sends still count; the one at midnight on the 1st is in the month.
+	if err := st.Purge(ctx, at("2026-12-20T12:00:00Z"), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(at("2026-11-01T00:00:00Z")); n != 2 {
+		t.Fatalf("after purge on Dec 20: %d sends kept, want 2", n)
+	}
+	if got := MonthStart(at("2026-12-20T12:00:00Z")); !got.Equal(at("2026-12-01T00:00:00Z")) {
+		t.Fatalf("MonthStart = %s", got)
+	}
+}

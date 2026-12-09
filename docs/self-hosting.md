@@ -128,7 +128,8 @@ client API authenticates them with `Authorization: Bearer <token>`.
 
 ```sh
 mmxd user add alice --data /var/lib/mailmaxxing              # prints a token
-mmxd user add bigco --max-agents 50 --sends-per-day 20000 --data /var/lib/mailmaxxing
+mmxd user add free1 --max-agents 1 --sends-per-month 1000 --data /var/lib/mailmaxxing
+mmxd user set free1 --max-agents 10 --sends-per-month 0 --data /var/lib/mailmaxxing   # upgrade: no monthly cap
 mmxd user token alice --data /var/lib/mailmaxxing            # another token for alice
 mmxd user list --data /var/lib/mailmaxxing
 mmxd user remove alice --data /var/lib/mailmaxxing
@@ -137,9 +138,12 @@ mmxd user remove alice --data /var/lib/mailmaxxing
 - `user add` and `user token` print the token alone on stdout (messages go to stderr), so
   `TOKEN=$(mmxd user add alice --data …)` works. The token is shown only once; the server
   stores only its SHA-256.
-- An account may own `--max-agents` agents (default 10) and send `--sends-per-day` envelopes per
-  rolling 24 hours (default 1000; knocks, accepts and messages all count). Over the quota the outbox
-  answers `429` with `Retry-After`.
+- An account may own `--max-agents` agents (default 10), send `--sends-per-day` envelopes per
+  rolling 24 hours (default 1000), and, with `--sends-per-month`, send at most that many per
+  calendar month (UTC; the allowance resets on the 1st; default 0, no monthly limit). Knocks,
+  accepts and messages all count; receiving does not. Over either limit the outbox answers `429`
+  `quota_exceeded` with `Retry-After` (for the monthly one, the time until the 1st).
+- `user set` changes an existing account's limits, only those given, for plan changes.
 - `user remove` deletes the account, its tokens and its agents. Agent names are never reused, so
   removed agents' addresses stay reserved.
 - These commands can run while the server is running.

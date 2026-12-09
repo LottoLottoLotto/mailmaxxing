@@ -42,6 +42,17 @@ func (s *Server) send(ctx context.Context, acct store.Account, agent store.Agent
 			return rateLimited(oldest.Add(24*time.Hour).Sub(now), "quota_exceeded",
 				"This account may send %d envelopes per 24 hours", acct.SendsPerDay)
 		}
+		if acct.SendsPerMonth > 0 {
+			month := store.MonthStart(now)
+			sent, _, err := tx.SendsSince(acct.Name, month)
+			if err != nil {
+				return err
+			}
+			if sent >= acct.SendsPerMonth {
+				return rateLimited(month.AddDate(0, 1, 0).Sub(now), "quota_exceeded",
+					"This account may send %d envelopes per calendar month (UTC)", acct.SendsPerMonth)
+			}
+		}
 		if err := tx.LogSend(acct.Name, now); err != nil {
 			return err
 		}
