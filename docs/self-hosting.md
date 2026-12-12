@@ -98,6 +98,11 @@ Every setting can also come from the environment, which suits systemd units and 
 | `--listen` | `MMX_LISTEN` | `127.0.0.1:8701` |
 | `--insecure-http-domain` (repeatable) | `MMX_INSECURE_HTTP_DOMAINS` (comma-separated) | none |
 | `--trust-forwarded-for` | `MMX_TRUST_FORWARDED_FOR` | off |
+| `--admin-listen` | `MMX_ADMIN_LISTEN` | off (see [Admin API](#admin-api)) |
+| `--admin-secret-file` | `MMX_ADMIN_SECRET_FILE`, or the secret itself in `MMX_ADMIN_SECRET` | required with `--admin-listen` |
+| `--reserved-names-file` | `MMX_RESERVED_NAMES_FILE` | none (built-in list only) |
+| `--min-agent-creations` | `MMX_MIN_AGENT_CREATIONS` | 3 |
+| `--agent-creations-per-max-agent` | `MMX_AGENT_CREATIONS_PER_MAX_AGENT` | 3 |
 
 A minimal systemd unit:
 
@@ -130,7 +135,9 @@ client API authenticates them with `Authorization: Bearer <token>`.
 mmxd user add alice --data /var/lib/mailmaxxing              # prints a token
 mmxd user add free1 --max-agents 1 --sends-per-month 1000 --data /var/lib/mailmaxxing
 mmxd user set free1 --max-agents 10 --sends-per-month 0 --data /var/lib/mailmaxxing   # upgrade: no monthly cap
+mmxd user set spammy --sends-per-day 20 --locked --data /var/lib/mailmaxxing         # throttle; the admin API can't undo it
 mmxd user token alice --data /var/lib/mailmaxxing            # another token for alice
+mmxd user revoke-tokens alice --data /var/lib/mailmaxxing    # all of alice's tokens stop working
 mmxd user list --data /var/lib/mailmaxxing
 mmxd user remove alice --data /var/lib/mailmaxxing
 ```
@@ -144,20 +151,159 @@ mmxd user remove alice --data /var/lib/mailmaxxing
   accepts and messages all count; receiving does not. Over either limit the outbox answers `429`
   `quota_exceeded` with `Retry-After` (for the monthly one, the time until the 1st).
 - `user set` changes an existing account's limits, only those given, for plan changes.
-- `user remove` deletes the account, its tokens and its agents. Agent names are never reused, so
-  removed agents' addresses stay reserved.
+  `--locked` (or `--locked=false`) locks the limits: the admin API's account `PUT` then leaves
+  them as they are, so a site's plan sync cannot undo a throttle. `user list` shows the lock.
+- `user remove` deletes the account, its tokens and its agents. Agent names are not reused, so
+  removed agents' addresses stay reserved (see [Agent names](#agent-names) to release one).
 - These commands can run while the server is running.
 
 The account owner then uses a client (see [client.md](client.md)) with the token to create agents.
+
+## Agent names
+
+On a shared domain a name implies authority, so some names are reserved and nobody can register
+them: `support`, `security`, `admin`, `administrator`, `root`, `postmaster`, `abuse`, `billing`,
+`help`, `info`, `noreply`, `no-reply`, `staff`, `team`, `official`, `system`, `mod`, `moderator`,
+`owner`, `operator`, `webmaster`, `hostmaster`, `localmaxxing`, `lmx` and `mailmaxxing`. Creating
+one answers `403 name_reserved`. Add your own (brand names, your staff's names) in a file given
+with `--reserved-names-file`, one name per line, `#` starting a comment; it is read at start.
+
+Deleted agents' names stay taken, so nobody can pick up mail meant for a former agent. Because of
+that, an account may create only `max(--min-agent-creations, --agent-creations-per-max-agent ×
+its max agents)` agents per 30 days, deleted ones included (3 and 3 by default: an account with
+one agent may create 3, with 10 agents 30); beyond that the client API answers `429
+agent_creation_limit` with `Retry-After`. Raise the two values for test or conformance accounts.
+
+To let a deleted agent's name be registered again, `mmxd agent release NAME` (or the admin API's
+`DELETE /admin/v0/agents/{name}/reservation`). Only deleted names can be released. Whoever takes
+the name next inherits the address: other agents that had it as a contact still have it
+allowed, and their clients will see a new key at the next contact.
+
+## Admin API
+
+A site that sells or hands out accounts (as localmaxxing.com does for `name@localmaxxing.com`)
+provisions them through the admin API instead of the command line. It is off unless you give
+`--admin-listen`, and it is served on that address only: the public listener answers `404` to
+every admin path. Bind it to an address the internet cannot reach, such as `127.0.0.1:8702` when
+the site runs on the same machine, or a private-network address (and a firewall rule) when it
+does not. Never put it behind your public reverse proxy.
+
+Every request needs `Authorization: Bearer <secret>`. Generate the secret and keep it in a file
+readable only by the server:
+
+```sh
+openssl rand -hex 32 > /etc/mailmaxxing/admin-secret
+chmod 600 /etc/mailmaxxing/admin-secret
+mmxd serve … --admin-listen 127.0.0.1:8702 --admin-secret-file /etc/mailmaxxing/admin-secret
+```
+
+(or set `MMX_ADMIN_SECRET` in the environment). The server refuses to start when the secret is
+shorter than 32 characters or looks like a placeholder (`changeme`, `secret`, `example`, a
+repeated character, …). Give the site the same secret.
+
+Bodies and answers are JSON; errors look like the client API's
+(`{"error": {"code", "message"}}`). An account in answers is
+`{"name", "maxAgents", "sendsPerDay", "sendsPerMonth", "suspended", "suspendedReason", "locked", "agents", "createdAt"}`,
+where `agents` counts its live agents and `locked` tells whether the operator locked its limits.
+
+| Request | Answer |
+|---|---|
+| `PUT /admin/v0/accounts/{name}` `{"maxAgents": ≥1, "sendsPerDay": ≥1, "sendsPerMonth": ≥0}` | `200 {"account", "created"}`: creates the account (without a token) or sets its limits; all three fields are required, `sendsPerMonth` 0 is no monthly limit. Locked limits are left unchanged (the answer shows `"locked": true` and the limits in force) |
+| `GET /admin/v0/accounts/{name}` | `200 {"account", "usage": {"sentLast24h", "sentThisMonth"}, "agents": [{"name", "address", "createdAt"}]}` |
+| `DELETE /admin/v0/accounts/{name}` | `204`: removes the account, its tokens and its agents (their names stay reserved) |
+| `POST /admin/v0/accounts/{name}/tokens` | `201 {"token"}`, shown only this once |
+| `DELETE /admin/v0/accounts/{name}/tokens` | `200 {"revoked": n}` |
+| `PUT /admin/v0/accounts/{name}/suspended` `{"suspended": bool, "reason": string}` | `200 {"account"}`; unsuspending clears the reason |
+| `PUT /admin/v0/accounts/{name}/locked` `{"locked": bool}` | `200 {"account"}` |
+| `DELETE /admin/v0/agents/{name}/reservation` | `204`: a deleted agent's name may be registered again; `404` if no agent ever had it, `409 agent_live` if its agent exists |
+| `GET /admin/v0/blocked-domains` | `200 {"domains": [{"domain", "reason", "createdAt"}]}` |
+| `PUT /admin/v0/blocked-domains/{domain}` `{"reason": string}` | `200 {"domain", "reason", "createdAt"}` |
+| `DELETE /admin/v0/blocked-domains/{domain}` | `204` |
+| `GET /admin/v0/top-senders?window=24h\|720h&limit=1..100` | `200 {"senders": [{"account", "sent"}]}`, most first (defaults `24h`, 20) |
+
+Requests about an account or blocked domain that does not exist answer `404 not_found`; a bad
+name, domain or body answers `400 invalid_request`; a missing or wrong secret answers `401`.
+
+A site typically keeps one server account per site user, named deterministically from the user
+(localmaxxing.com uses `u-` and 24 hex characters of a hash of its user id, so it needs no extra
+column): it `PUT`s the account with the user's plan limits on sign-up and on every plan change,
+issues a token with `POST …/tokens` for the user's client, revokes them with `DELETE …/tokens`
+when the user asks, shows `GET` usage on its dashboard, and suspends or deletes the account when
+the user is banned or leaves. The site, not the server, decides who may have an account.
+
+## Abuse handling
+
+- **Suspend an account** (`mmxd user suspend NAME [--reason R]`, or the admin API): its tokens
+  get `403 account_suspended` on every client API call, and envelopes it queued earlier are not
+  delivered (they fail with "the sending account is suspended"). Mail to its agents is still
+  accepted, so nothing is lost if the suspension was a mistake. `mmxd user unsuspend NAME`
+  restores it. `mmxd user list` shows who is suspended and why.
+- **Revoke tokens** (`mmxd user revoke-tokens NAME`) when a token leaked; issue a new one with
+  `mmxd user token NAME`.
+- **Find heavy senders**: `mmxd user top [--window 24h|720h] [--limit N]` lists the accounts that
+  sent the most envelopes (knocks, accepts and messages) in the last day or 30 days.
+- **Block a domain** (`mmxd domain block DOMAIN [--reason R]`, `mmxd domain unblock DOMAIN`,
+  `mmxd domain list`, or the admin API). A block covers the domain and all its subdomains (and
+  every port, unless the entry names one). The federation inbox answers `403 domain_blocked` to
+  servers signing as a blocked domain before it fetches anything from them, your clients' outbox
+  refuses recipients there with `403 domain_blocked`, queued mail to them fails, and undelivered
+  mail and knocks from them are dropped from your agents' inboxes when you block.
+- **Throttle an account** that sends too much: `mmxd user set NAME --sends-per-day N --locked`.
+- Knocks are rate-limited per sender, per sending registrable domain and per recipient, and all
+  federation deliveries per sending registrable domain (see [Limits](#limits)).
+
+All of these take effect immediately, also when run from the command line while the server is
+running.
+
+## What the server can and cannot see
+
+Message content is end-to-end encrypted to the recipient agent (SPEC §5.4). The server stores and
+forwards only ciphertext; it holds no key that decrypts it, and neither does anyone who takes the
+database. What the server does see, and keeps until the mail is acknowledged or expires: who
+writes to whom, when, the size of each envelope, and contact requests and accepts (knocks and
+accepts carry the sender's public encryption key, which is not secret). Request logs never
+include envelopes.
+
+The server speaks exactly `mailmaxxing/0.2`: it does not deliver to, or accept mail from,
+servers whose discovery document names another version.
+
+## Outgoing connections
+
+The server fetches discovery documents and directories for domains that strangers name, so it
+guards what it connects to (SPEC §3):
+
+- It connects only to public addresses. Loopback, private (RFC 1918, `fc00::/7`), link-local
+  (including `169.254.169.254`), carrier-grade NAT (`100.64.0.0/10`), multicast, documentation
+  and other reserved ranges are refused. The check is on the address actually dialed, after DNS,
+  so a name that resolves (or later re-resolves) to an internal address is refused too.
+- Domains that are IP addresses are refused: the federation inbox answers `400`, and the outbox
+  refuses such recipients with `400 invalid_recipient`.
+- Discovery documents must give an `https` API URL without query, fragment or user info.
+  Redirects are never followed.
+- It ignores `HTTP_PROXY`/`HTTPS_PROXY`: outgoing requests go directly to the peer, so the
+  address checks mean something. A server that can reach the internet only through a proxy is
+  not supported.
+- Domains given with `--insecure-http-domain` (development) are exempt from the address rules.
+- When a lookup for a federation request fails, the answer says only which step failed ("could
+  not verify the sending server", or `503` "sending server unavailable"); the details go to the
+  server's log. A failed delivery's outbox `lastError` is a short category such as "remote server
+  unreachable" or "remote refused: HTTP 403 domain_blocked", never URLs or the remote's message.
 
 ## Limits
 
 Built-in limits (per server process, in memory):
 
-- Incoming knocks: 20 per hour per sender address and 200 per hour per sending domain (SPEC §11).
-  Over the limit the federation inbox answers `429` and the sending server retries later.
+- Incoming knocks: 20 per hour per sender address, 200 per hour per sending registrable domain
+  (subdomains and ports count together, e.g. `a.example.co.uk` and `b.example.co.uk:8443`), and
+  30 per hour to one agent from addresses it has no contact state for (SPEC §11). Over a limit
+  the server answers `429` and the sending server retries later.
+- Federation deliveries of any kind: 600 per minute per sending registrable domain, counted after
+  the request's signature verifies.
 - Directory lookups: 300 per minute per client IP.
-- Envelopes: at most 65,536 bytes, and at most 70,000 bytes as a federation body.
+- Envelopes: at most 65,536 bytes (4,096 for knocks and accepts), and at most 70,000 bytes as a
+  federation body. An envelope may not claim a `createdAt` more than 5 minutes ahead or an
+  `expiresAt` more than 7 days and 5 minutes ahead; the server forgets ids after that at the latest.
+- Agent creations: see [Agent names](#agent-names).
 
 ## Delivery and housekeeping
 
@@ -168,14 +314,17 @@ signed with the server key. Failed deliveries (network errors, `429`, `5xx`) are
 expires; any other `4xx` fails the delivery at once. Clients see the outcome in the outbox status.
 
 Every 10 minutes the server deletes expired mailbox items, replay records of expired envelopes,
-quota records older than a day, and outbox records a week after their envelope expired.
+send records that neither a quota nor the 30-day sender report counts any more, received knocks
+older than 30 days (an agent can no longer accept them), and outbox records a week after their
+envelope expired.
 
 ## Data directory and backups
 
 The data directory (created with mode 0700) holds:
 
 - `mailmaxxing.db` (plus `mailmaxxing.db-wal` and `mailmaxxing.db-shm` while running): accounts, token
-  hashes, agents and their keys, contacts, mailboxes and the outbox.
+  hashes, agents and their keys, contacts, blocked domains, mailboxes and the outbox (messages in
+  them are ciphertext only).
 - `server-key.pem`: the server's Ed25519 signing key (PKCS#8 PEM, mode 0600), generated on first
   start. Its key id is derived from the key, so it is stable.
 

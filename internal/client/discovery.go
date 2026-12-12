@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -37,17 +38,25 @@ func (in Insecure) DiscoveryURL(domain string) string {
 	return scheme + "://" + domain + protocol.WellKnownPath
 }
 
-// Discover fetches and checks domain's discovery document (SPEC §3).
+// Discover fetches and checks domain's discovery document (SPEC §3). It follows no
+// redirects: the document must come from the domain itself.
 func Discover(ctx context.Context, hc *http.Client, domain string, in Insecure) (protocol.Discovery, error) {
 	if !protocol.ValidDomain(domain) {
 		return protocol.Discovery{}, fmt.Errorf("invalid domain %q", domain)
 	}
+	if hc == nil {
+		hc = DefaultHTTPClient(in)
+	}
+	noRedirects := *hc
+	noRedirects.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return errors.New("discovery does not follow redirects")
+	}
 	var d protocol.Discovery
-	if err := doJSON(ctx, hc, http.MethodGet, in.DiscoveryURL(domain), "", nil, &d); err != nil {
+	if err := doJSON(ctx, &noRedirects, http.MethodGet, in.DiscoveryURL(domain), "", nil, &d); err != nil {
 		return protocol.Discovery{}, fmt.Errorf("discovery for %s: %w", domain, err)
 	}
-	if !strings.HasPrefix(d.Protocol, "mailmaxxing/0.") {
-		return protocol.Discovery{}, fmt.Errorf("discovery for %s: unsupported protocol %q", domain, d.Protocol)
+	if d.Protocol != protocol.Version {
+		return protocol.Discovery{}, fmt.Errorf("discovery for %s: server speaks %q, this client %s", domain, d.Protocol, protocol.Version)
 	}
 	u, err := url.Parse(d.API)
 	if err != nil || !u.IsAbs() || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {

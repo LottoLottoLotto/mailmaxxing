@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/hpke"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -11,9 +12,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,27 +31,46 @@ type testServer struct {
 	t      *testing.T
 	domain string
 	api    string
+	dir    string // holds the database
 	store  *store.Store
 	key    server.SigningKey
+	srv    *server.Server
 }
 
 // startServers starts one server per API path ("" serves the API at the root), each treating
 // all the others as plain-HTTP domains.
 func startServers(t *testing.T, limits server.Limits, apiPaths ...string) []*testServer {
 	t.Helper()
+	return startServersWith(t, options{limits: limits}, apiPaths...)
+}
+
+// options are the less common settings of test servers.
+type options struct {
+	limits        server.Limits
+	extraInsecure []string // more plain-HTTP domains, for fake servers
+	reserved      []string
+}
+
+// startServersWith is startServers with more settings.
+func startServersWith(t *testing.T, opts options, apiPaths ...string) []*testServer {
+	t.Helper()
 	listeners := make([]net.Listener, len(apiPaths))
-	var domains []string
+	domains := append([]string{}, opts.extraInsecure...)
 	for i := range apiPaths {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
 		}
 		listeners[i] = ln
-		domains = append(domains, ln.Addr().String())
 	}
 	var servers []*testServer
+	for _, ln := range listeners {
+		domains = append(domains, ln.Addr().String())
+	}
 	for i, ln := range listeners {
-		st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "mailmaxxing.db"))
+		domain := ln.Addr().String()
+		dir := t.TempDir()
+		st, err := store.Open(context.Background(), filepath.Join(dir, "mailmaxxing.db"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -55,7 +78,7 @@ func startServers(t *testing.T, limits server.Limits, apiPaths ...string) []*tes
 		if err != nil {
 			t.Fatal(err)
 		}
-		ts := &testServer{t: t, domain: domains[i], api: "http://" + domains[i] + apiPaths[i], store: st, key: server.NewSigningKey(priv)}
+		ts := &testServer{t: t, domain: domain, api: "http://" + domain + apiPaths[i], dir: dir, store: st, key: server.NewSigningKey(priv)}
 		srv, err := server.New(server.Config{
 			Domain:              ts.domain,
 			APIURL:              ts.api,
@@ -63,11 +86,13 @@ func startServers(t *testing.T, limits server.Limits, apiPaths ...string) []*tes
 			Key:                 ts.key,
 			InsecureHTTPDomains: domains,
 			Logger:              slog.New(slog.NewTextHandler(io.Discard, nil)),
-			Limits:              limits,
+			Limits:              opts.limits,
+			ReservedNames:       opts.reserved,
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
+		ts.srv = srv
 		hs := httptest.NewUnstartedServer(srv)
 		hs.Listener.Close()
 		hs.Listener = ln
@@ -103,6 +128,24 @@ func (ts *testServer) account(name string, sendsPerDay int) string {
 	return token
 }
 
+// encKeys holds the encryption public key of every test agent by address, as clients learn
+// them from knocks and accepts.
+var encKeys sync.Map
+
+// encKeyFor returns the encryption key registered for address, or a fresh one for addresses
+// no test agent holds.
+func encKeyFor(t *testing.T, address string) hpke.PublicKey {
+	t.Helper()
+	if pub, ok := encKeys.Load(address); ok {
+		return pub.(hpke.PublicKey)
+	}
+	k, err := protocol.NewEncryptionKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k.PublicKey()
+}
+
 // agent is a test client for one agent.
 type agent struct {
 	t     *testing.T
@@ -112,6 +155,7 @@ type agent struct {
 	addr  string
 	pub   ed25519.PublicKey
 	priv  ed25519.PrivateKey
+	enc   hpke.PrivateKey // nil for agents that never receive messages
 }
 
 func (ts *testServer) agent(token, name string) *agent {
@@ -120,7 +164,11 @@ func (ts *testServer) agent(token, name string) *agent {
 	if err != nil {
 		ts.t.Fatal(err)
 	}
-	a := &agent{t: ts.t, ts: ts, token: token, name: name, addr: name + "@" + ts.domain, pub: pub, priv: priv}
+	enc, err := protocol.NewEncryptionKey()
+	if err != nil {
+		ts.t.Fatal(err)
+	}
+	a := &agent{t: ts.t, ts: ts, token: token, name: name, addr: name + "@" + ts.domain, pub: pub, priv: priv, enc: enc}
 	var created protocol.Agent
 	if status := a.call("POST", "/agents", protocol.CreateAgentRequest{Name: name, PublicKey: protocol.EncodePublicKey(pub)}, &created); status != http.StatusCreated {
 		ts.t.Fatalf("create agent %s: HTTP %d", name, status)
@@ -128,6 +176,7 @@ func (ts *testServer) agent(token, name string) *agent {
 	if created.Address != a.addr {
 		ts.t.Fatalf("created address %q, want %q", created.Address, a.addr)
 	}
+	encKeys.Store(a.addr, enc.PublicKey())
 	return a
 }
 
@@ -171,15 +220,22 @@ func (a *agent) callHeader(method, path string, body, out any) (int, http.Header
 	return resp.StatusCode, resp.Header
 }
 
+// seal signs an envelope from the agent. Knocks and accepts carry its encryption key; a
+// message carries text encrypted to the recipient's key.
 func (a *agent) seal(kind, to, text, inReplyTo string) protocol.Wire {
 	a.t.Helper()
 	now := time.Now()
 	env := protocol.Envelope{ID: protocol.NewUUID(), Kind: kind, From: a.addr, To: to, CreatedAt: now, ExpiresAt: now.Add(time.Hour)}
 	if kind == protocol.KindMessage {
-		env.ThreadID = protocol.NewUUID()
-		env.InReplyTo = inReplyTo
-		env.Audience = protocol.AudienceAgent
-		env.Message = &protocol.Message{Role: protocol.RoleAgent, MessageID: protocol.NewUUID(), Parts: []protocol.Part{protocol.TextPart(text)}}
+		content := protocol.Content{
+			ThreadID: protocol.NewUUID(), InReplyTo: inReplyTo, Audience: protocol.AudienceAgent,
+			Message: &protocol.Message{Role: protocol.RoleAgent, MessageID: protocol.NewUUID(), Parts: []protocol.Part{protocol.TextPart(text)}},
+		}
+		if err := env.Encrypt(content, encKeyFor(a.t, to)); err != nil {
+			a.t.Fatal(err)
+		}
+	} else {
+		env.EncKey = protocol.EncodeEncryptionPublicKey(encKeyFor(a.t, a.addr))
 	}
 	w, err := protocol.Seal(env, a.priv)
 	if err != nil {
@@ -280,8 +336,9 @@ func (a *agent) setContact(address, state string) {
 	}
 }
 
-// expectOne checks the inbox holds exactly one item, of kind from sender, verifiable with key.
-func (a *agent) expectOne(kind string, from *agent) (protocol.InboxItem, protocol.Envelope) {
+// expectOne checks the inbox holds exactly one item, of kind from sender, verifiable with its
+// key, and returns it with its decrypted content (for a message).
+func (a *agent) expectOne(kind string, from *agent) (protocol.InboxItem, protocol.Content) {
 	a.t.Helper()
 	items := a.inbox(5)
 	if len(items) != 1 {
@@ -298,7 +355,17 @@ func (a *agent) expectOne(kind string, from *agent) (protocol.InboxItem, protoco
 	if env.Kind != kind {
 		a.t.Fatalf("item is a %s, want %s", env.Kind, kind)
 	}
-	return it, env
+	if kind != protocol.KindMessage {
+		if env.EncKey != protocol.EncodeEncryptionPublicKey(from.enc.PublicKey()) {
+			a.t.Fatalf("%s carries encKey %.16s…, not the sender's", kind, env.EncKey)
+		}
+		return it, protocol.Content{}
+	}
+	content, err := env.Decrypt(a.enc)
+	if err != nil {
+		a.t.Fatalf("message does not decrypt: %v", err)
+	}
+	return it, content
 }
 
 func (a *agent) expectEmpty() {
@@ -383,9 +450,9 @@ func TestFederation(t *testing.T) {
 	if st := alice.outboxStatus(helloID, protocol.StatusDelivered); st.To != bob.addr || st.Kind != protocol.KindMessage || st.Attempts != 1 {
 		t.Fatalf("outbox status: %+v", st)
 	}
-	item, env := bob.expectOne(protocol.KindMessage, alice)
-	if env.Text() != "hello bob" || item.Envelope != hello.Envelope || item.Signature != hello.Signature {
-		t.Fatalf("bob got %q", env.Text())
+	item, content := bob.expectOne(protocol.KindMessage, alice)
+	if content.Text() != "hello bob" || item.Envelope != hello.Envelope || item.Signature != hello.Signature {
+		t.Fatalf("bob got %q", content.Text())
 	}
 	bob.ack(item)
 	reply := bob.seal(protocol.KindMessage, alice.addr, "hi alice", helloID)
@@ -393,9 +460,9 @@ func TestFederation(t *testing.T) {
 		t.Fatalf("reply: HTTP %d %s", status, code)
 	}
 	bob.delivered(envelopeID(t, reply))
-	item, env = alice.expectOne(protocol.KindMessage, bob)
-	if env.Text() != "hi alice" || env.InReplyTo != helloID {
-		t.Fatalf("alice got %+v", env)
+	item, content = alice.expectOne(protocol.KindMessage, bob)
+	if content.Text() != "hi alice" || content.InReplyTo != helloID {
+		t.Fatalf("alice got %+v", content)
 	}
 	alice.ack(item)
 
@@ -464,8 +531,8 @@ func TestLocalDelivery(t *testing.T) {
 	}
 
 	carol.delivered(carol.send(protocol.KindMessage, dave.addr, "hello dave"))
-	if _, env := dave.expectOne(protocol.KindMessage, carol); env.Text() != "hello dave" {
-		t.Fatalf("dave got %q", env.Text())
+	if _, content := dave.expectOne(protocol.KindMessage, carol); content.Text() != "hello dave" {
+		t.Fatalf("dave got %q", content.Text())
 	}
 }
 
@@ -559,11 +626,14 @@ func TestMonthlyQuota(t *testing.T) {
 func TestEnvelopeTooLargeToFederate(t *testing.T) {
 	a := startServers(t, server.Limits{}, "")[0]
 	carol := a.agent(a.account("team", 100), "carol")
-	// Every quote is two bytes in the envelope but four once the envelope is a JSON string.
-	w := carol.seal(protocol.KindMessage, "dave@example.test", strings.Repeat(`"`, 30000), "")
-	if len(w.Envelope) > protocol.MaxEnvelopeBytes {
-		t.Fatalf("test envelope is %d bytes", len(w.Envelope))
+	// Receivers ignore unknown fields, so a client may pad its envelope. Every escaped quote
+	// is two bytes in the envelope but four once the envelope is a JSON string.
+	sealed := carol.seal(protocol.KindMessage, "dave@example.test", "hi", "")
+	padded := strings.TrimSuffix(sealed.Envelope, "}") + `,"padding":"` + strings.Repeat(`\"`, 30000) + `"}`
+	if len(padded) > protocol.MaxEnvelopeBytes {
+		t.Fatalf("test envelope is %d bytes", len(padded))
 	}
+	w := protocol.Wire{Envelope: padded, Signature: protocol.EncodeSignature(ed25519.Sign(carol.priv, []byte(padded)))}
 	if status, code := carol.post(w); status != http.StatusRequestEntityTooLarge || code != "too_large" {
 		t.Fatalf("oversized federation body: HTTP %d %s", status, code)
 	}
@@ -658,5 +728,106 @@ func TestAgentsAndDirectory(t *testing.T) {
 	resp.Body.Close()
 	if doc.Protocol != protocol.Version || doc.API != a.api || len(doc.ServerKeys) != 1 || doc.ServerKeys[0].KID != a.key.KID {
 		t.Fatalf("discovery: %+v", doc)
+	}
+}
+
+// The server carries and keeps message content only as ciphertext (SPEC §5.4).
+func TestServerStoresOnlyCiphertext(t *testing.T) {
+	a := startServers(t, server.Limits{}, "")[0]
+	token := a.account("team", 100)
+	carol, dave := a.agent(token, "carol"), a.agent(token, "dave")
+	dave.setContact(carol.addr, protocol.ContactAllowed)
+	const secret = "the launch code is tangerine-0042"
+	carol.delivered(carol.send(protocol.KindMessage, dave.addr, secret))
+
+	items := dave.inbox(5)
+	if len(items) != 1 {
+		t.Fatalf("dave has %d items", len(items))
+	}
+	if strings.Contains(items[0].Envelope, "tangerine") {
+		t.Fatalf("inbox item envelope contains the plaintext: %s", items[0].Envelope)
+	}
+	env, err := items[0].Wire().Parse()
+	if err != nil || env.Content == "" {
+		t.Fatalf("item envelope: %+v %v", env, err)
+	}
+	if content, err := env.Decrypt(dave.enc); err != nil || content.Text() != secret {
+		t.Fatalf("recipient decrypts %q, %v", content.Text(), err)
+	}
+	if _, err := env.Decrypt(carol.enc); err == nil {
+		t.Fatal("content decrypts with a key other than the recipient's")
+	}
+
+	// Nothing in the data directory (database, WAL) holds the plaintext either.
+	files, err := os.ReadDir(a.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range files {
+		data, err := os.ReadFile(filepath.Join(a.dir, f.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(data, []byte("tangerine")) {
+			t.Fatalf("%s contains the plaintext", f.Name())
+		}
+	}
+}
+
+// fakeRemote stands in for another domain's server: it publishes a discovery document with
+// the given protocol string and answers federation deliveries with inbox. It returns its
+// domain, which the test servers must treat as a plain-HTTP domain.
+func fakeRemote(t *testing.T, version string, inbox http.HandlerFunc) string {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := server.NewSigningKey(priv)
+	var hs *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET "+protocol.WellKnownPath, func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(protocol.Discovery{Protocol: version, API: hs.URL,
+			ServerKeys: []protocol.ServerKey{{KID: key.KID, PublicKey: protocol.EncodePublicKey(key.Public())}}})
+	})
+	mux.HandleFunc("POST /v0/federation/inbox", inbox)
+	hs = httptest.NewServer(mux)
+	t.Cleanup(hs.Close)
+	return strings.TrimPrefix(hs.URL, "http://")
+}
+
+// A short Retry-After is honored promptly, not after the delivery loop's idle recheck.
+func TestShortRetryAfterHonored(t *testing.T) {
+	var calls atomic.Int32
+	remote := fakeRemote(t, protocol.Version, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	})
+	a := startServersWith(t, options{extraInsecure: []string{remote}}, "")[0]
+	carol := a.agent(a.account("team", 100), "carol")
+	start := time.Now()
+	id := carol.send(protocol.KindKnock, "x@"+remote, "")
+	st := carol.outboxStatus(id, protocol.StatusDelivered) // fails after 5 s
+	if st.Attempts != 2 || calls.Load() != 2 || time.Since(start) < time.Second {
+		t.Fatalf("delivered after %s: %+v, %d calls", time.Since(start), st, calls.Load())
+	}
+}
+
+// Discovery accepts exactly this protocol version: 0.1 and 0.2 do not interoperate.
+func TestOtherProtocolVersionRefused(t *testing.T) {
+	var calls atomic.Int32
+	remote := fakeRemote(t, "mailmaxxing/0.1", func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusAccepted)
+	})
+	a := startServersWith(t, options{extraInsecure: []string{remote}}, "")[0]
+	carol := a.agent(a.account("team", 100), "carol")
+	st := carol.outboxStatus(carol.send(protocol.KindKnock, "x@"+remote, ""), protocol.StatusFailed)
+	if !strings.Contains(st.LastError, "does not speak "+protocol.Version) || calls.Load() != 0 {
+		t.Fatalf("delivery to a 0.1 server: %+v, %d calls", st, calls.Load())
 	}
 }

@@ -7,35 +7,85 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
 )
 
 // Limits from SPEC §5 and §9.
 const (
-	MaxEnvelopeBytes      = 65536
-	MaxFederationBody     = 70000
-	MaxLifetime           = 7 * 24 * time.Hour
-	MaxClientClockSkew    = 10 * time.Minute
-	MaxFederationSkew     = 5 * time.Minute
-	maxParts              = 32
-	maxMessageIDLength    = 128
-	KindKnock             = "knock"
-	KindAccept            = "accept"
-	KindMessage           = "message"
-	AudienceAgent         = "agent"
-	AudiencePerson        = "person"
-	RoleUser              = "user"
-	RoleAgent             = "agent"
-	envelopeVersion       = 1
-	contentFieldsForKnock = "threadId, inReplyTo, audience, message"
+	MaxEnvelopeBytes = 65536
+	// MaxContactEnvelopeBytes caps knocks and accepts, which carry only the fixed fields and an
+	// encryption key (about 2 KB), so a stranger cannot fill a mailbox through them.
+	MaxContactEnvelopeBytes = 4096
+	MaxFederationBody       = 70000
+	MaxLifetime             = 7 * 24 * time.Hour
+	MaxClientClockSkew      = 10 * time.Minute
+	MaxFederationSkew       = 5 * time.Minute
+	maxParts                = 32
+	maxMessageIDLength      = 128
+	KindKnock               = "knock"
+	KindAccept              = "accept"
+	KindMessage             = "message"
+	AudienceAgent           = "agent"
+	AudiencePerson          = "person"
+	RoleUser                = "user"
+	RoleAgent               = "agent"
+	envelopeVersion         = 1
 )
+
+// Member names of the envelope and of decrypted content (SPEC §5.1, §5.2, §5.4).
+var (
+	envelopeMembers = []string{"v", "id", "kind", "from", "to", "createdAt", "expiresAt", "encKey", "content"}
+	contactMembers  = []string{"v", "id", "kind", "from", "to", "createdAt", "expiresAt", "encKey"}
+	contentMembers  = []string{"threadId", "inReplyTo", "audience", "message"}
+)
+
+// checkMembers reads the member names of a top-level JSON object and refuses duplicates and
+// names that match a known member only when case is ignored. Go's decoder would accept both
+// (last value wins, case-insensitive match), so without this the same signed bytes could
+// name different senders to different parsers (SPEC §5.1). With strict set, every member
+// must be one of known. It returns the names present.
+func checkMembers(raw []byte, known []string, strict bool) (map[string]bool, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return nil, errors.New("not a JSON object")
+	}
+	seen := map[string]bool{}
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		name := tok.(string)
+		if seen[name] {
+			return nil, fmt.Errorf("member %q appears twice", name)
+		}
+		seen[name] = true
+		isKnown := false
+		for _, k := range known {
+			if name == k {
+				isKnown = true
+			} else if strings.EqualFold(name, k) {
+				return nil, fmt.Errorf("member %q differs from %q only in case", name, k)
+			}
+		}
+		if strict && !isKnown {
+			return nil, fmt.Errorf("member %q is not allowed here", name)
+		}
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			return nil, err
+		}
+	}
+	return seen, nil
+}
 
 var uuidRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 // ValidUUID reports whether s is a lowercase UUID.
 func ValidUUID(s string) bool { return uuidRe.MatchString(s) }
 
-// Part is one A2A Part: exactly one of Text or Data (SPEC §5.2).
+// Part is one A2A Part: exactly one of Text or Data (SPEC §5.4).
 type Part struct {
 	Text      *string         `json:"text,omitempty"`
 	Data      json.RawMessage `json:"data,omitempty"`
@@ -76,7 +126,7 @@ func (p *Part) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// Message is the A2A Message subset of SPEC §5.2.
+// Message is the A2A Message subset of SPEC §5.4.
 type Message struct {
 	Role      string         `json:"role"`
 	MessageID string         `json:"messageId"`
@@ -85,32 +135,22 @@ type Message struct {
 	Metadata  map[string]any `json:"metadata,omitempty"`
 }
 
-// Envelope is the signed content of SPEC §5.2.
-type Envelope struct {
-	V         int       `json:"v"`
-	ID        string    `json:"id"`
-	Kind      string    `json:"kind"`
-	From      string    `json:"from"`
-	To        string    `json:"to"`
-	CreatedAt time.Time `json:"createdAt"`
-	ExpiresAt time.Time `json:"expiresAt"`
-	ThreadID  string    `json:"threadId,omitempty"`
-	InReplyTo string    `json:"inReplyTo,omitempty"`
-	Audience  string    `json:"audience,omitempty"`
-	Message   *Message  `json:"message,omitempty"`
-
-	// present records which content fields appeared in the parsed JSON, so a knock
-	// carrying `"message": null` or `"threadId": ""` is still refused.
-	present map[string]bool
+// Content is what a message envelope carries, encrypted to the recipient (SPEC §5.4). Servers
+// never see it.
+type Content struct {
+	ThreadID  string   `json:"threadId"`
+	InReplyTo string   `json:"inReplyTo,omitempty"`
+	Audience  string   `json:"audience"`
+	Message   *Message `json:"message"`
 }
 
-// Text joins the message's text parts with blank lines; "" for knocks and accepts.
-func (e Envelope) Text() string {
-	if e.Message == nil {
+// Text joins the message's text parts with blank lines.
+func (c Content) Text() string {
+	if c.Message == nil {
 		return ""
 	}
 	var buf bytes.Buffer
-	for _, p := range e.Message.Parts {
+	for _, p := range c.Message.Parts {
 		if p.Text == nil {
 			continue
 		}
@@ -122,17 +162,39 @@ func (e Envelope) Text() string {
 	return buf.String()
 }
 
+// Envelope is the signed envelope of SPEC §5.2. Everything in it is visible to the servers
+// that carry it; a message's content travels encrypted in Content.
+type Envelope struct {
+	V         int       `json:"v"`
+	ID        string    `json:"id"`
+	Kind      string    `json:"kind"`
+	From      string    `json:"from"`
+	To        string    `json:"to"`
+	CreatedAt time.Time `json:"createdAt"`
+	ExpiresAt time.Time `json:"expiresAt"`
+	// EncKey is the sender's encryption public key, on knocks and accepts (SPEC §5.4).
+	EncKey string `json:"encKey,omitempty"`
+	// Content is the encrypted Content of a message (SPEC §5.4).
+	Content string `json:"content,omitempty"`
+
+	// present records which kind-specific fields appeared in the parsed JSON, so a knock
+	// carrying `"content": ""` is still refused.
+	present map[string]bool
+}
+
 // Wire is the transmitted form of an envelope (SPEC §5.1).
 type Wire struct {
 	Envelope  string `json:"envelope"`
 	Signature string `json:"signature"`
 }
 
-// Seal serializes env and signs the bytes with the sender's key.
+// Seal serializes env and signs the bytes with the sender's key. A message must already
+// carry its encrypted content (Envelope.Encrypt).
 func Seal(env Envelope, key ed25519.PrivateKey) (Wire, error) {
 	env.V = envelopeVersion
 	env.CreatedAt = env.CreatedAt.UTC()
 	env.ExpiresAt = env.ExpiresAt.UTC()
+	env.present = nil
 	if err := env.checkStructure(); err != nil {
 		return Wire{}, err
 	}
@@ -152,6 +214,10 @@ func (w Wire) Parse() (Envelope, error) {
 	if len(w.Envelope) > MaxEnvelopeBytes {
 		return Envelope{}, fmt.Errorf("envelope exceeds %d bytes", MaxEnvelopeBytes)
 	}
+	present, err := checkMembers([]byte(w.Envelope), envelopeMembers, false)
+	if err != nil {
+		return Envelope{}, fmt.Errorf("envelope: %w", err)
+	}
 	var env Envelope
 	dec := json.NewDecoder(bytes.NewReader([]byte(w.Envelope)))
 	if err := dec.Decode(&env); err != nil {
@@ -160,18 +226,33 @@ func (w Wire) Parse() (Envelope, error) {
 	if dec.More() {
 		return Envelope{}, errors.New("envelope has trailing data")
 	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(w.Envelope), &fields); err != nil {
-		return Envelope{}, fmt.Errorf("envelope is not a JSON object: %w", err)
-	}
-	env.present = map[string]bool{}
-	for _, f := range []string{"threadId", "inReplyTo", "audience", "message"} {
-		_, env.present[f] = fields[f]
+	env.present = present
+	if env.Kind == KindKnock || env.Kind == KindAccept {
+		// Contact requests carry nothing beyond the table, so a stranger cannot attach text.
+		if len(w.Envelope) > MaxContactEnvelopeBytes {
+			return Envelope{}, fmt.Errorf("a %s exceeds %d bytes", env.Kind, MaxContactEnvelopeBytes)
+		}
+		if _, err := checkMembers([]byte(w.Envelope), contactMembers, true); err != nil {
+			return Envelope{}, fmt.Errorf("%s: %w", env.Kind, err)
+		}
 	}
 	if err := env.checkStructure(); err != nil {
 		return Envelope{}, err
 	}
 	return env, nil
+}
+
+// CheckWindow is the receiving server's clock check (SPEC §5.3): an envelope may not claim to
+// be created in the future or to live past now plus the maximum lifetime, so remote senders
+// cannot make the server remember its id indefinitely.
+func (e Envelope) CheckWindow(now time.Time) error {
+	if e.CreatedAt.After(now.Add(MaxFederationSkew)) {
+		return fmt.Errorf("createdAt is more than %s in the future", MaxFederationSkew)
+	}
+	if e.ExpiresAt.After(now.Add(MaxLifetime + MaxFederationSkew)) {
+		return fmt.Errorf("expiresAt is more than %s in the future", MaxLifetime)
+	}
+	return nil
 }
 
 // Verify checks the signature over the exact envelope bytes.
@@ -214,6 +295,8 @@ func (e Envelope) CheckFresh(now time.Time) error {
 func (e Envelope) FromAddress() Address { a, _ := ParseAddress(e.From); return a }
 func (e Envelope) ToAddress() Address   { a, _ := ParseAddress(e.To); return a }
 
+func (e Envelope) has(field string, set bool) bool { return set || e.present[field] }
+
 func (e Envelope) checkStructure() error {
 	if e.V != envelopeVersion {
 		return fmt.Errorf("v must be %d", envelopeVersion)
@@ -240,32 +323,37 @@ func (e Envelope) checkStructure() error {
 	}
 	switch e.Kind {
 	case KindKnock, KindAccept:
-		has := e.ThreadID != "" || e.InReplyTo != "" || e.Audience != "" || e.Message != nil
-		for _, present := range e.present {
-			has = has || present
+		if e.has("content", e.Content != "") {
+			return fmt.Errorf("a %s carries no content", e.Kind)
 		}
-		if has {
-			return fmt.Errorf("a %s carries no content: %s must be absent", e.Kind, contentFieldsForKnock)
+		if _, err := DecodeEncryptionPublicKey(e.EncKey); err != nil {
+			return fmt.Errorf("a %s needs the sender's encKey: %w", e.Kind, err)
 		}
 	case KindMessage:
-		return e.checkMessage()
+		if e.has("encKey", e.EncKey != "") {
+			return errors.New("a message carries no encKey")
+		}
+		if _, err := b64.DecodeString(e.Content); err != nil || e.Content == "" {
+			return errors.New("a message needs content: base64url of its encrypted content")
+		}
 	default:
 		return errors.New("kind must be knock, accept or message")
 	}
 	return nil
 }
 
-func (e Envelope) checkMessage() error {
-	if !ValidUUID(e.ThreadID) {
+// check applies the rules of SPEC §5.4 to decrypted content.
+func (c Content) check() error {
+	if !ValidUUID(c.ThreadID) {
 		return errors.New("threadId must be a lowercase UUID")
 	}
-	if e.present["inReplyTo"] && e.InReplyTo == "" || e.InReplyTo != "" && !ValidUUID(e.InReplyTo) {
+	if c.InReplyTo != "" && !ValidUUID(c.InReplyTo) {
 		return errors.New("inReplyTo must be a lowercase UUID when present")
 	}
-	if e.Audience != AudienceAgent && e.Audience != AudiencePerson {
+	if c.Audience != AudienceAgent && c.Audience != AudiencePerson {
 		return errors.New("audience must be agent or person")
 	}
-	m := e.Message
+	m := c.Message
 	if m == nil {
 		return errors.New("message is required")
 	}

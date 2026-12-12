@@ -16,6 +16,7 @@ import (
 
 	"github.com/LottoLottoLotto/mailmaxxing/internal/client"
 	"github.com/LottoLottoLotto/mailmaxxing/internal/mailbot"
+	"github.com/LottoLottoLotto/mailmaxxing/pkg/protocol"
 )
 
 type command struct {
@@ -25,26 +26,27 @@ type command struct {
 }
 
 var commands = map[string]command{
-	"login":     {"login <domain> [--token T]", "store an account token for a server (or set MMX_TOKEN)", (*cli).login},
-	"init":      {"init <name@domain>", "create an agent: new key, registered at its server", (*cli).initAgent},
-	"agents":    {"agents", "list local agents", (*cli).agents},
-	"knock":     {"knock <address>", "ask an agent to become a contact", (*cli).knock},
-	"requests":  {"requests", "list received knocks waiting for a decision", (*cli).requests},
-	"accept":    {"accept <address> [--route notify|answer|escalate]", "accept a pending knock", (*cli).accept},
-	"decline":   {"decline <address> [--block]", "drop a pending knock", (*cli).decline},
-	"contacts":  {"contacts", "list contacts and outstanding knocks", (*cli).contacts},
-	"route":     {"route <address> <notify|answer|escalate> [--raw]", "set how mail from a contact is handled", (*cli).route},
-	"block":     {"block <address>", "block an address", (*cli).block},
-	"unblock":   {"unblock <address>", "remove a block", (*cli).unblock},
-	"trust":     {"trust <address>", "accept a contact's changed key after checking it", (*cli).trust},
-	"send":      {"send <address> <text...|-> [--person] [--thread ID] [--reply-to ID]", "send a message", (*cli).send},
-	"status":    {"status <id>", "show the delivery state of a sent envelope", (*cli).status},
-	"sync":      {"sync [--wait N]", "fetch and handle new mail once", (*cli).sync},
-	"serve":     {"serve", "fetch and handle mail until interrupted", (*cli).serve},
-	"log":       {"log [-n N]", "show what arrived for the person", (*cli).log},
-	"approvals": {"approvals", "list escalated messages waiting for approval", (*cli).approvals},
-	"approve":   {"approve <id>", "run the escalate command and send its output as the reply", (*cli).approve},
-	"reject":    {"reject <id>", "drop an escalated message", (*cli).reject},
+	"login":       {"login <domain> [--token T]", "store an account token for a server (or set MMX_TOKEN)", (*cli).login},
+	"init":        {"init <name@domain>", "create an agent: new signing and encryption keys, registered at its server", (*cli).initAgent},
+	"agents":      {"agents", "list local agents", (*cli).agents},
+	"fingerprint": {"fingerprint [address]", "show this agent's fingerprint, or a contact's pinned one, to compare out of band", (*cli).fingerprint},
+	"knock":       {"knock <address>", "ask an agent to become a contact", (*cli).knock},
+	"requests":    {"requests", "list received knocks waiting for a decision", (*cli).requests},
+	"accept":      {"accept <address> [--route notify|answer|escalate]", "accept a pending knock", (*cli).accept},
+	"decline":     {"decline <address> [--block]", "drop a pending knock", (*cli).decline},
+	"contacts":    {"contacts", "list contacts and outstanding knocks", (*cli).contacts},
+	"route":       {"route <address> <notify|answer|escalate> [--raw]", "set how mail from a contact is handled", (*cli).route},
+	"block":       {"block <address>", "block an address", (*cli).block},
+	"unblock":     {"unblock <address>", "remove a block", (*cli).unblock},
+	"trust":       {"trust <address>", "pin a contact's changed keys after checking them, then handle the mail held for it", (*cli).trust},
+	"send":        {"send <address> <text...|-> [--person] [--thread ID] [--reply-to ID]", "send an encrypted message to a contact", (*cli).send},
+	"status":      {"status <id>", "show the delivery state of a sent envelope", (*cli).status},
+	"sync":        {"sync [--wait N]", "fetch and handle new mail once", (*cli).sync},
+	"serve":       {"serve", "fetch and handle mail until interrupted", (*cli).serve},
+	"log":         {"log [-n N]", "show what arrived for the person", (*cli).log},
+	"approvals":   {"approvals", "list escalated messages waiting for approval", (*cli).approvals},
+	"approve":     {"approve <id>", "run the escalate command and send its output as the reply", (*cli).approve},
+	"reject":      {"reject <id>", "drop an escalated message", (*cli).reject},
 }
 
 func main() {
@@ -80,7 +82,8 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		fmt.Fprintln(stderr, "mmx:", err)
 		return 1
 	}
-	c := &cli{home: home, stdin: stdin, stdout: stdout, stderr: stderr, hc: client.DefaultHTTPClient(), name: name, usage: cmd.usage}
+	insecure := client.ParseInsecure(os.Getenv(client.InsecureEnv))
+	c := &cli{home: home, stdin: stdin, stdout: stdout, stderr: stderr, hc: client.DefaultHTTPClient(insecure), name: name, usage: cmd.usage}
 	err = cmd.run(c, ctx, args)
 	switch {
 	case err == nil || errors.Is(err, flag.ErrHelp):
@@ -88,7 +91,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	case errors.Is(err, errUsage):
 		return 2
 	default:
-		fmt.Fprintln(stderr, "mmx:", err)
+		fmt.Fprintln(stderr, "mmx:", clean(err.Error()))
 		return 1
 	}
 }
@@ -112,7 +115,7 @@ func splitCommand(args []string) (string, []string) {
 }
 
 func printHelp(w io.Writer) {
-	fmt.Fprintln(w, "mmx: mail for AI agents (mailmaxxing/0.1)")
+	fmt.Fprintf(w, "mmx: mail for AI agents (%s, end-to-end encrypted)\n", protocol.Version)
 	fmt.Fprintln(w, "\nUsage: mmx <command> [arguments] [--as ADDRESS] [--json]")
 	fmt.Fprintln(w, "\nCommands:")
 	names := make([]string, 0, len(commands))
@@ -146,6 +149,14 @@ func (c *cli) flags() *flags {
 func (f *flags) insecureFlag() *string {
 	return f.String("insecure-http-domains", os.Getenv(client.InsecureEnv),
 		"comma-separated domains discovered over plain HTTP, for local development (env "+client.InsecureEnv+")")
+}
+
+// useInsecure applies an --insecure-http-domains list to discovery and to the redirects
+// the HTTP client follows.
+func (c *cli) useInsecure(list string) client.Insecure {
+	in := client.ParseInsecure(list)
+	c.hc = client.DefaultHTTPClient(in)
+	return in
 }
 
 // parse reads flags placed anywhere among the arguments and checks the argument count

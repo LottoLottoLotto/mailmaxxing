@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/LottoLottoLotto/mailmaxxing/internal/client"
@@ -32,7 +33,8 @@ func (c *cli) login(ctx context.Context, args []string) error {
 	if *token == "" {
 		return errors.New("no token: pass --token or set " + TokenEnv)
 	}
-	disc, err := client.Discover(ctx, c.hc, domain, client.ParseInsecure(*insecure))
+	in := c.useInsecure(*insecure)
+	disc, err := client.Discover(ctx, c.hc, domain, in)
 	if err != nil {
 		return err
 	}
@@ -52,7 +54,7 @@ func (c *cli) login(ctx context.Context, args []string) error {
 		}
 		return c.printJSON(map[string]any{"domain": domain, "api": disc.API, "agents": agents})
 	}
-	fmt.Fprintf(c.stdout, "logged in to %s (%s); the account has %d agent(s)\n", domain, disc.API, len(agents))
+	fmt.Fprintln(c.stdout, clean(fmt.Sprintf("logged in to %s (%s); the account has %d agent(s)", domain, disc.API, len(agents))))
 	return nil
 }
 
@@ -62,14 +64,17 @@ func (c *cli) initAgent(ctx context.Context, args []string) error {
 	if err := c.parse(f, args, 1, 1); err != nil {
 		return err
 	}
-	info, err := c.home.Init(ctx, c.hc, f.args[0], client.ParseInsecure(*insecure))
+	in := c.useInsecure(*insecure)
+	info, err := c.home.Init(ctx, c.hc, f.args[0], in)
 	if err != nil {
 		return err
 	}
 	if f.json {
 		return c.printJSON(info)
 	}
-	fmt.Fprintf(c.stdout, "created %s\npublic key %s\n", info.Address, info.PublicKey)
+	fmt.Fprintf(c.stdout, "created %s\npublic key %s\nfingerprint %s\n", info.Address, info.PublicKey, info.Fingerprint())
+	fmt.Fprintf(c.stdout, "back up %s (key and enckey): without enckey, mail to this agent cannot be read\n",
+		filepath.Join(c.home.Dir, "agents", info.Address))
 	return nil
 }
 
@@ -92,7 +97,7 @@ func (c *cli) agents(ctx context.Context, args []string) error {
 		fmt.Fprintln(c.stdout, "no local agents; run: mmx init NAME@DOMAIN")
 	}
 	for _, a := range agents {
-		fmt.Fprintf(c.stdout, "%s\t%s\n", a.Address, a.API)
+		fmt.Fprintln(c.stdout, clean(a.Address+"\t"+a.API))
 	}
 	return nil
 }

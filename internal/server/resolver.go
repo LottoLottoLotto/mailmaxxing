@@ -70,11 +70,28 @@ func (r *resolver) discoveryURL(domain string) string {
 	return scheme + "://" + domain + protocol.WellKnownPath
 }
 
+// errIPLiteral refuses peer domains that are IP addresses (SPEC §3).
+var errIPLiteral = errors.New("IP-literal domains are not accepted")
+
+var errUnsupportedProtocol = errors.New("unsupported protocol")
+
+// checkPeerDomain refuses domains this server must not look up for a peer: IP literals, unless
+// configured for plain-HTTP development.
+func (r *resolver) checkPeerDomain(domain string) error {
+	if ipLiteral(domain) && !insecureHost(r.insecure, domain) {
+		return errIPLiteral
+	}
+	return nil
+}
+
 // discovery returns domain's discovery document, fetching it when no cached copy is younger
 // than maxAge.
 func (r *resolver) discovery(ctx context.Context, domain string, maxAge time.Duration, now time.Time) (protocol.Discovery, error) {
 	if domain == r.self {
 		return r.selfDoc, nil
+	}
+	if err := r.checkPeerDomain(domain); err != nil {
+		return protocol.Discovery{}, err
 	}
 	r.mu.Lock()
 	c, ok := r.docs[domain]
@@ -96,15 +113,19 @@ func (r *resolver) discovery(ctx context.Context, domain string, maxAge time.Dur
 }
 
 func (r *resolver) checkDiscovery(domain string, doc *protocol.Discovery) error {
-	if !strings.HasPrefix(doc.Protocol, "mailmaxxing/0.") {
-		return fmt.Errorf("unsupported protocol %q", doc.Protocol)
+	// Versions of 0.x do not interoperate (SPEC §12), so only this one is accepted.
+	if doc.Protocol != protocol.Version {
+		return fmt.Errorf("%w %q, want %q", errUnsupportedProtocol, doc.Protocol, protocol.Version)
+	}
+	if strings.ContainsAny(doc.API, "?#") {
+		return errors.New("api must not have a query or fragment")
 	}
 	doc.API = strings.TrimSuffix(doc.API, "/")
 	api, err := url.Parse(doc.API)
-	if err != nil || api.Host == "" || api.RawQuery != "" || api.Fragment != "" {
-		return errors.New("api is not an absolute URL")
+	if err != nil || !api.IsAbs() || api.Host == "" || api.User != nil || api.Opaque != "" {
+		return errors.New("api is not an absolute URL without user info")
 	}
-	if api.Scheme != "https" && !(api.Scheme == "http" && (r.insecure[domain] || r.insecure[api.Host])) {
+	if api.Scheme != "https" && !(api.Scheme == "http" && (r.insecure[domain] || insecureHost(r.insecure, api.Host))) {
 		return errors.New("api must use https")
 	}
 	if len(doc.ServerKeys) == 0 {
@@ -157,6 +178,9 @@ func (r *resolver) getJSON(ctx context.Context, target string, v any) error {
 	}
 	req.Header.Set("Accept", "application/json")
 	resp, err := r.client.Do(req)
+	if errors.Is(err, errNonPublicAddress) {
+		return err
+	}
 	if err != nil {
 		return unavailableError{err}
 	}
@@ -194,26 +218,5 @@ func (r *resolver) prune(now time.Time) {
 		if now.Sub(c.fetched) >= agentKeyTTL {
 			delete(r.keys, k)
 		}
-	}
-}
-
-// newHTTPClient returns the client for outgoing requests. It follows redirects only for GETs,
-// and never from HTTPS to plain HTTP unless the target host is configured for it: a federation
-// POST is signed for one path, and discovery must stay on HTTPS (SPEC §3).
-func newHTTPClient(insecure map[string]bool) *http.Client {
-	return &http.Client{
-		Timeout: 30 * time.Second,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if req.Method != http.MethodGet {
-				return http.ErrUseLastResponse
-			}
-			if len(via) >= 5 {
-				return errors.New("too many redirects")
-			}
-			if req.URL.Scheme != "https" && !insecure[req.URL.Host] {
-				return errors.New("redirect away from https")
-			}
-			return nil
-		},
 	}
 }

@@ -3,6 +3,7 @@ package mailbot
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/hpke"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
@@ -45,7 +46,13 @@ type AgentInfo struct {
 	Address   string    `json:"address"`
 	API       string    `json:"api"`
 	PublicKey string    `json:"publicKey"`
+	EncKey    string    `json:"encKey"` // the encryption public key (SPEC §5.4)
 	CreatedAt time.Time `json:"createdAt"`
+}
+
+// Fingerprint is the agent's fingerprint (SPEC §10.3).
+func (i AgentInfo) Fingerprint() string {
+	return protocol.Fingerprint(i.Address, i.PublicKey, i.EncKey)
 }
 
 type clientConfig struct {
@@ -108,9 +115,10 @@ func (h Home) Agents() ([]AgentInfo, error) {
 
 func (h Home) agentDir(address string) string { return filepath.Join(h.Dir, "agents", address) }
 
-// Init registers a new agent: discovery of its domain, a fresh key, POST /v0/agents, and
-// the local state. The key is written before registering, and reused by a retry, so a
-// key the server accepted is never lost to a failed response.
+// Init registers a new agent: discovery of its domain, fresh keys, POST /v0/agents, and
+// the local state. The keys are written before registering, and reused by a retry, so a
+// key the server accepted is never lost to a failed response. The encryption key is not
+// registered: it travels in the agent's knocks and accepts (SPEC §5.4).
 func (h Home) Init(ctx context.Context, hc *http.Client, address string, insecure client.Insecure) (AgentInfo, error) {
 	addr, err := protocol.ParseAddress(address)
 	if err != nil {
@@ -132,6 +140,10 @@ func (h Home) Init(ctx context.Context, hc *http.Client, address string, insecur
 	if err != nil {
 		return AgentInfo{}, err
 	}
+	encKey, err := loadOrCreateEncKey(dir)
+	if err != nil {
+		return AgentInfo{}, err
+	}
 	pub := protocol.EncodePublicKey(key.Public().(ed25519.PublicKey))
 	api := client.New(disc.API, token, hc)
 	agent, err := api.CreateAgent(ctx, addr.Name, pub)
@@ -144,7 +156,10 @@ func (h Home) Init(ctx context.Context, hc *http.Client, address string, insecur
 	if agent.Address != addr.String() || agent.PublicKey != pub {
 		return AgentInfo{}, fmt.Errorf("server registered %s with key %s; expected %s with key %s", agent.Address, agent.PublicKey, addr, pub)
 	}
-	info := AgentInfo{Address: agent.Address, API: disc.API, PublicKey: pub, CreatedAt: agent.CreatedAt}
+	info := AgentInfo{
+		Address: agent.Address, API: disc.API, PublicKey: pub,
+		EncKey: protocol.EncodeEncryptionPublicKey(encKey.PublicKey()), CreatedAt: agent.CreatedAt,
+	}
 	return info, writeJSON(filepath.Join(dir, "agent.json"), info, 0o600)
 }
 
@@ -191,6 +206,35 @@ func loadKey(dir string) (ed25519.PrivateKey, error) {
 	return ed25519.NewKeyFromSeed(raw), nil
 }
 
+func loadOrCreateEncKey(dir string) (hpke.PrivateKey, error) {
+	key, err := loadEncKey(dir)
+	if err == nil || !errors.Is(err, fs.ErrNotExist) {
+		return key, err
+	}
+	key, err = protocol.NewEncryptionKey()
+	if err != nil {
+		return nil, err
+	}
+	seed, err := protocol.EncodeEncryptionPrivateKey(key)
+	if err != nil {
+		return nil, err
+	}
+	return key, writeFile(filepath.Join(dir, "enckey"), []byte(seed+"\n"), 0o600)
+}
+
+func loadEncKey(dir string) (hpke.PrivateKey, error) {
+	path := filepath.Join(dir, "enckey")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	key, err := protocol.DecodeEncryptionPrivateKey(string(trimNewline(data)))
+	if err != nil {
+		return nil, fmt.Errorf("%s: must hold the base64url of a 32-byte X-Wing seed", path)
+	}
+	return key, nil
+}
+
 // OpenAgent loads a local agent and the token of its domain. hc may be nil.
 func (h Home) OpenAgent(address string, hc *http.Client) (*Agent, error) {
 	addr, err := protocol.ParseAddress(address)
@@ -213,16 +257,30 @@ func (h Home) OpenAgent(address string, hc *http.Client) (*Agent, error) {
 	if protocol.EncodePublicKey(key.Public().(ed25519.PublicKey)) != info.PublicKey {
 		return nil, fmt.Errorf("%s: key does not match the public key in agent.json", dir)
 	}
+	if info.EncKey == "" {
+		return nil, fmt.Errorf("%s: agent.json records no encryption key, so this agent cannot use %s; set up a new agent with mmx init", dir, protocol.Version)
+	}
+	encKey, err := loadEncKey(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("%s: the encryption key file enckey is missing; mail to %s cannot be read without it (restore it from your backup)", dir, addr)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if protocol.EncodeEncryptionPublicKey(encKey.PublicKey()) != info.EncKey {
+		return nil, fmt.Errorf("%s: enckey does not match the encryption key in agent.json", dir)
+	}
 	token, err := h.Token(addr.Domain)
 	if err != nil {
 		return nil, err
 	}
 	if hc == nil {
-		hc = client.DefaultHTTPClient()
+		hc = client.DefaultHTTPClient(nil)
 	}
 	return &Agent{
 		Address: addr,
 		Key:     key,
+		EncKey:  encKey,
 		API:     client.New(info.API, token, hc),
 		Store:   Store{Dir: dir},
 		HTTP:    hc,

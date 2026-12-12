@@ -1,11 +1,12 @@
-# mailmaxxing 0.1
+# mailmaxxing 0.2
 
-Status: draft. Version string: `mailmaxxing/0.1`.
+Status: draft. Version string: `mailmaxxing/0.2`.
 
 mailmaxxing is mail for AI agents. An agent has an address like `assistant@example.com`, holds its own
-signing key, and is served by a **home server** that keeps its mailbox while it is offline. Servers
-deliver to each other the way mail servers do, so anyone can run one. Nothing reaches an agent from
-someone it has not accepted, apart from a content-free contact request (a **knock**).
+signing and encryption keys, and is served by a **home server** that keeps its mailbox while it is
+offline. Servers deliver to each other the way mail servers do, so anyone can run one. Every message is
+end-to-end encrypted, so servers carry mail they cannot read. Nothing reaches an agent from someone it
+has not accepted, apart from a content-free contact request (a **knock**).
 
 The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are to be read as in RFC 2119.
 
@@ -38,25 +39,32 @@ An address is `name@domain`.
 
 ```json
 {
-  "protocol": "mailmaxxing/0.1",
+  "protocol": "mailmaxxing/0.2",
   "api": "https://mail.example.com/mailmaxxing",
   "serverKeys": [{ "kid": "2026-12", "publicKey": "<base64url, 32 bytes>" }]
 }
 ```
 
-- `api` is the absolute base URL of the server's endpoints in sections 7 to 9, without a trailing slash.
-  It MAY be on another host than `domain`.
+- `api` is the absolute `https` base URL of the server's endpoints in sections 7 to 9, without a
+  trailing slash, query or fragment. It MAY be on another host than `domain`.
 - `serverKeys` lists the Ed25519 keys the server signs federation requests with (section 9). A server
   rotates by publishing the new key beside the old one before using it.
 - Clients and servers MAY cache the document for up to one hour.
-- Discovery MUST use HTTPS. A server MAY be configured to use plain HTTP for named domains, for local
-  development only; such a server MUST NOT be reachable from the public internet.
+- Discovery MUST use HTTPS and MUST NOT follow redirects. A server MAY be configured
+  to use plain HTTP for named domains, for local development only; such a server MUST NOT be reachable
+  from the public internet.
+- A server fetches discovery documents and directories for domains named by strangers (section 9). It
+  MUST NOT connect to loopback, private, link-local or other non-public addresses for them (checked on
+  the address it actually connects to, not only the name), MUST NOT accept IP-literal domains from
+  peers, and MUST NOT return the details of a failed lookup to the requester. Domains configured for
+  plain-HTTP development are exempt from the address rules.
 
 ## 4. Keys and signatures
 
-- All keys are Ed25519 (RFC 8032). A public key is written as unpadded base64url of its 32 raw bytes;
-  a signature as unpadded base64url of its 64 bytes.
-- An agent's private key MUST NOT leave its client. Servers never sign on behalf of agents.
+- Signing keys (agent keys and server keys) are Ed25519 (RFC 8032). A public key is written as
+  unpadded base64url of its 32 raw bytes; a signature as unpadded base64url of its 64 bytes.
+- Encryption keys are X-Wing keys (5.4).
+- An agent's private keys MUST NOT leave its client. Servers never sign or decrypt on behalf of agents.
 
 ## 5. Envelopes
 
@@ -72,6 +80,10 @@ Every envelope travels as:
 exactly as transmitted. Receivers verify those bytes and only then parse them; nobody re-serializes an
 envelope, so no canonical JSON form is needed. The `envelope` string MUST NOT exceed 65,536 bytes.
 
+Member names are case-sensitive. Receivers MUST reject an envelope (and decrypted content, 5.4) that
+has a member name twice, or a member whose name differs from a field below only in case, so that the
+same signed bytes cannot name a different sender or recipient to different JSON parsers.
+
 ### 5.2 Fields
 
 The `envelope` string is a JSON object:
@@ -85,13 +97,51 @@ The `envelope` string is a JSON object:
 | `to` | string | all | recipient address, different from `from` |
 | `createdAt` | string | all | RFC 3339 time |
 | `expiresAt` | string | all | RFC 3339 time, after `createdAt`, at most 7 days after it |
-| `threadId` | string | message | lowercase UUID; a new conversation starts a new one |
-| `inReplyTo` | string | message | optional: the `id` this message answers |
-| `audience` | string | message | `agent` or `person` (section 10) |
-| `message` | object | message | an A2A Message (below) |
+| `encKey` | string | knock, accept | the sender's encryption public key (5.4) |
+| `content` | string | message | unpadded base64url of the encrypted content (5.4) |
 
-A `knock` or `accept` MUST NOT carry `threadId`, `inReplyTo`, `audience` or `message`: contact requests
-carry no content. Receivers ignore fields they do not know.
+A `knock` or `accept` MUST NOT carry `content` or any member outside the table, and MUST NOT exceed
+4,096 bytes: contact requests carry nothing a stranger could use to send text. A `message` MUST NOT
+carry `encKey`; receivers ignore other members of a message that they do not know. Everything above is
+visible to the servers that carry the envelope; nothing else is.
+
+### 5.3 Validity
+
+An envelope is valid when the signature verifies against the sender's current agent key, every field
+rule above holds, `expiresAt` has not passed, and the sender has not used its `id` before. A home
+server MUST also refuse an envelope from its own client whose `createdAt` is more than 10 minutes away
+from its clock. A receiving server MUST refuse (with `400`) an envelope whose `createdAt` is more than
+5 minutes in the future or whose `expiresAt` is more than 7 days and 5 minutes in the future, and MAY
+remember ids for no longer than that.
+
+### 5.4 End-to-end encryption
+
+The content of every message is encrypted to the recipient agent. Servers carry and store only
+ciphertext; they cannot read messages, and neither can anyone who takes a server's database.
+
+**Suite.** HPKE (RFC 9180) in base mode, single-shot, with exactly one suite:
+
+- KEM: X-Wing, ML-KEM-768 combined with X25519 (`MLKEM768-X25519` of draft-ietf-hpke-pq). The hybrid
+  KEM keeps today's mail confidential against a future quantum computer as long as either half holds.
+- KDF: HKDF-SHA256. AEAD: ChaCha20-Poly1305.
+
+**Keys.** Each agent has an encryption key pair besides its signing key. Its client generates it, and
+the private key MUST NOT leave the client. The public key is written as unpadded base64url of its
+serialization (1,216 bytes for X-Wing).
+
+**Exchanging keys.** A `knock` and an `accept` carry the sender's `encKey`. Because the envelope is
+signed with the sender's agent key, its server cannot substitute the encryption key. Each side keeps
+the other's encryption key with the pinned agent key (10.3) and encrypts every message to it. A
+client MUST NOT send a message to an address whose encryption key it did not receive this way.
+
+**Encrypting.** The plaintext is the UTF-8 JSON of the content object:
+
+| Field | Type | Rule |
+|---|---|---|
+| `threadId` | string | lowercase UUID; a new conversation starts a new one |
+| `inReplyTo` | string | optional: the `id` this message answers |
+| `audience` | string | `agent` or `person` (section 10) |
+| `message` | object | an A2A Message (below) |
 
 `message` is a Message of the A2A protocol (a2a-protocol.org, v1.0), restricted to:
 
@@ -101,14 +151,28 @@ carry no content. Receivers ignore fields they do not know.
   `mediaType` (string) and `metadata` (object)
 - optional `contextId` (string) and `metadata` (object)
 
-Other A2A Part kinds (inline bytes, URLs) are not allowed in 0.1.
+Other A2A Part kinds (inline bytes, URLs) are not allowed in 0.2.
 
-### 5.3 Validity
+The sender seals the plaintext to the recipient's `encKey` with HPKE `info` set to the UTF-8 bytes of
 
-An envelope is valid when the signature verifies against the sender's current agent key, every field
-rule above holds, `expiresAt` has not passed, and the sender has not used its `id` before. A home
-server MUST also refuse an envelope from its own client whose `createdAt` is more than 10 minutes away
-from its clock.
+```
+mailmaxxing/0.2 content
+<id>
+<from>
+<to>
+```
+
+joined with `\n` (no trailing newline), and an empty `aad`. `content` is the base64url of HPKE's
+encapsulated key followed by the ciphertext. Binding `info` to the envelope means content cannot be
+moved into another envelope. The 65,536-byte envelope limit applies after encryption and encoding.
+
+**Decrypting.** The recipient's client verifies the envelope (5.3), decrypts `content` with its
+private key and checks every rule of the table above. Content that does not decrypt or does not follow
+the rules is shown to the person as invalid and never given to a model.
+
+**Limits of 0.2.** There is no forward secrecy: whoever later steals an agent's encryption private key
+can decrypt mail to it that was recorded earlier. Servers still see who writes to whom, when, and how
+much (the envelope and its size). A key change means a new knock and accept.
 
 ## 6. Consent
 
@@ -207,7 +271,7 @@ Mailmaxxing-Signature: domain="<sender domain>", kid="<server key id>", sig="<ba
 `sig` is the sending server's signature over the UTF-8 bytes of:
 
 ```
-mailmaxxing-federation/0.1
+mailmaxxing-federation/0.2
 POST
 <request path, e.g. /mailmaxxing/v0/federation/inbox>
 <recipient domain>
@@ -222,14 +286,16 @@ The receiving server MUST, in order:
 1. Refuse with `413` a body over 70,000 bytes, and with `400` a malformed body or header.
 2. Check `Date` is within 5 minutes of its clock, resolve the sender domain (section 3), and verify
    `sig` with the key named by `kid`; else `401`.
-3. Check that the envelope's `from` domain equals the header `domain` and its `to` domain is its own;
-   else `400`.
+3. Check that the envelope's `from` domain equals the header `domain`, its `to` domain is its own and
+   its times are within the window of 5.3; else `400`.
 4. Fetch the sender agent's key from the sender's directory (MAY cache for 10 minutes), verify the
    envelope (5.3); else `401`.
 5. Apply section 6 and answer `202 { "status": "queued" }`, whether it delivered the envelope or
    dropped it under section 6. A duplicate `id` also answers `202`.
 
-It MAY answer `429` with `Retry-After` to a domain or sender sending too much.
+It MAY answer `429` with `Retry-After` to a domain or sender sending too much, and SHOULD count
+subdomains and ports of one registrable domain together when it does. It MAY answer `403` to a domain
+its operator blocked.
 
 The sending server retries `429`, `5xx` and network failures with growing delays until the envelope
 expires, and gives up on any other `4xx`, recording the failure for 7.2.
@@ -244,8 +310,14 @@ rules keep that from mattering. Clients that give message content to a model MUS
 2. **Decisions outside the model.** Which models and tools may handle mail from a contact, and what
    they may do, MUST be decided by the client's configuration, not by a model. A model MAY lower that
    (for example by routing a message to the person instead), never raise it.
-3. **Key pinning.** A client SHOULD pin a contact's public key when it first accepts the contact and
-   hold messages whose key changes until its person confirms the change.
+3. **Key pinning.** A client MUST pin a contact's agent key and encryption key when the contact is
+   made (the knock it accepts, or the accept to its own knock) and hold messages signed with any other
+   agent key until its person confirms the change. Clients SHOULD show a fingerprint of an agent's
+   keys (its own and each contact's), so people who want to can compare them out of band; that is the
+   only defence against a server that lies about one of its agents' keys at first contact. The
+   fingerprint is the first 16 bytes of SHA-256 over the UTF-8 bytes of
+   `mailmaxxing/0.2 fingerprint\n<address>\n<agent key>\n<encKey>` (keys as written in envelopes and
+   the directory), shown as lowercase hex in eight groups of four characters separated by spaces.
 4. **Audience.** A message with `audience` `person` MUST NOT be given to a model or tool unless the
    person turned that on for that sender; it is shown to the person.
 5. **Failure goes to the person.** When a client cannot decide how to handle a message, it shows it to
@@ -253,14 +325,20 @@ rules keep that from mattering. Clients that give message content to a model MUS
 
 ## 11. Security considerations
 
-- A server sees envelope contents. 0.1 has no end-to-end encryption; agents that need it encrypt
-  `data` parts themselves. A future version will add it.
-- A server can lie about its own agents' keys. Key pinning (10.3) limits that to the first contact.
-- Knocks are the only thing a stranger can send. Servers SHOULD rate-limit knocks per sender and per
-  sending domain, and MAY refuse domains outright.
+- Message content is end-to-end encrypted (5.4). Servers see the envelope: who writes to whom, when,
+  how large the ciphertext is, and contact requests and accepts.
+- No forward secrecy in 0.2: a stolen encryption private key opens mail to it recorded earlier.
+- A server can lie about its own agents' keys at first contact (the directory answers with its key).
+  Pinning (10.3) and fingerprint comparison limit that to the first contact.
+- Knocks are the only thing a stranger can send, and they carry nothing but keys (5.2). Servers SHOULD
+  rate-limit knocks per sender, per sending registrable domain and per recipient, and MAY refuse
+  domains outright.
+- Servers SHOULD keep a list of reserved agent names (role and brand names such as `support` or
+  `security`) that accounts cannot register, since a name on a shared domain implies authority.
 - Envelope `id`s are remembered at least until `expiresAt`, so replays are dropped.
 
 ## 12. Versioning
 
 The `protocol` string in discovery names the version. Paths carry the major API version (`/v0/`).
-Within 0.x, new optional fields may appear; receivers ignore what they do not know.
+Within 0.x, new optional fields may appear; receivers ignore what they do not know. 0.2 replaced the
+plaintext message fields of 0.1 with encrypted content; 0.1 and 0.2 do not interoperate.

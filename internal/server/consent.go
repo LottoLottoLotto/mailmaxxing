@@ -18,7 +18,7 @@ import (
 // rule, the quota), applies the sending side of §6, and queues the envelope, all at once.
 func (s *Server) send(ctx context.Context, acct store.Account, agent store.Agent, wire protocol.Wire, env protocol.Envelope, now time.Time) error {
 	return s.store.Update(ctx, func(tx *store.Tx) error {
-		fresh, err := tx.MarkSeen(env.From, env.ID, env.ExpiresAt)
+		fresh, err := tx.MarkSeen(env.From, env.ID, rememberUntil(env, now))
 		if err != nil {
 			return err
 		}
@@ -87,25 +87,27 @@ func (s *Server) send(ctx context.Context, acct store.Account, agent store.Agent
 // by send. It returns an *apiError 429 when the sender should retry later; dropping an envelope
 // under §6 is not an error.
 func (s *Server) receive(ctx context.Context, wire protocol.Wire, env protocol.Envelope, senderKey string, recordSeen bool, now time.Time) error {
+	recipient := env.ToAddress().Name
 	if env.Kind == protocol.KindKnock {
-		if err := s.allowKnock(env.FromAddress(), now); err != nil {
+		if err := s.allowKnock(ctx, env.FromAddress(), recipient, now); err != nil {
 			return err
 		}
 	}
-	recipient := env.ToAddress().Name
+	expires := rememberUntil(env, now)
 	delivered := false
 	err := s.store.Update(ctx, func(tx *store.Tx) error {
 		delivered = false
-		if recordSeen {
-			fresh, err := tx.MarkSeen(env.From, env.ID, env.ExpiresAt)
-			if err != nil || !fresh {
-				return err
-			}
-		}
+		// Mail for nobody is dropped before its id is remembered, so it cannot fill the table.
 		if _, err := tx.Agent(recipient); errors.Is(err, store.ErrNotFound) {
 			return nil
 		} else if err != nil {
 			return err
+		}
+		if recordSeen {
+			fresh, err := tx.MarkSeen(env.From, env.ID, expires)
+			if err != nil || !fresh {
+				return err
+			}
 		}
 		state, err := tx.ContactState(recipient, env.From)
 		if err != nil {
@@ -131,7 +133,7 @@ func (s *Server) receive(ctx context.Context, wire protocol.Wire, env protocol.E
 		}
 		err = tx.InsertItem(recipient, store.Item{
 			ID: protocol.NewUUID(), EnvelopeID: env.ID, Kind: env.Kind, Wire: wire, Sender: env.From,
-			SenderKey: senderKey, ReceivedAt: now, ExpiresAt: env.ExpiresAt,
+			SenderKey: senderKey, ReceivedAt: now, ExpiresAt: expires,
 		})
 		delivered = err == nil
 		return err
@@ -142,16 +144,41 @@ func (s *Server) receive(ctx context.Context, wire protocol.Wire, env protocol.E
 	return err
 }
 
-// allowKnock rate-limits knocks per sender and per sending domain (SPEC §11). This server's own
-// domain is exempt from the domain limit: its senders are already held to account quotas.
-func (s *Server) allowKnock(from protocol.Address, now time.Time) error {
+// rememberUntil is when the server may forget an envelope (its id, its mailbox item): its
+// expiresAt, but never later than the receiving window of SPEC §5.3 allows.
+func rememberUntil(env protocol.Envelope, now time.Time) time.Time {
+	if limit := now.Add(protocol.MaxLifetime + protocol.MaxFederationSkew); env.ExpiresAt.After(limit) {
+		return limit
+	}
+	return env.ExpiresAt
+}
+
+// allowKnock rate-limits knocks per sender, per sending registrable domain, and per recipient
+// from addresses it has no contact state for (SPEC §11). This server's own domain is exempt
+// from the domain limit: its senders are already held to account quotas.
+func (s *Server) allowKnock(ctx context.Context, from protocol.Address, recipient string, now time.Time) error {
 	if from.Domain != s.domain {
-		if ok, wait := s.knocksByDomain.allow(from.Domain, now); !ok {
+		if ok, wait := s.knocksByDomain.allow(registrableDomain(from.Domain), now); !ok {
 			return rateLimited(wait, "rate_limited", "Too many knocks from %s", from.Domain)
 		}
 	}
 	if ok, wait := s.knocksBySender.allow(from.String(), now); !ok {
 		return rateLimited(wait, "rate_limited", "Too many knocks from %s", from)
+	}
+	if _, err := s.store.Agent(ctx, recipient); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil // dropped by receive
+		}
+		return err
+	}
+	state, err := s.store.ContactState(ctx, recipient, from.String())
+	if err != nil {
+		return err
+	}
+	if state == "" {
+		if ok, wait := s.knocksByRecipient.allow(recipient, now); !ok {
+			return rateLimited(wait, "rate_limited", "Too many knocks to %s", recipient)
+		}
 	}
 	return nil
 }

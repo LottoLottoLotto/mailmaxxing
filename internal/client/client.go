@@ -35,14 +35,33 @@ type Client struct {
 // New returns a Client for api; httpClient may be nil.
 func New(api, token string, httpClient *http.Client) *Client {
 	if httpClient == nil {
-		httpClient = DefaultHTTPClient()
+		httpClient = DefaultHTTPClient(nil)
 	}
 	return &Client{API: strings.TrimRight(api, "/"), Token: token, HTTP: httpClient}
 }
 
-// DefaultHTTPClient has a timeout long enough for the longest inbox long-poll.
-func DefaultHTTPClient() *http.Client {
-	return &http.Client{Timeout: (MaxWait + 30) * time.Second}
+// DefaultHTTPClient has a timeout long enough for the longest inbox long-poll, and follows
+// only redirects that cannot leak a token or a request body: GET requests, to the same
+// host when they carry Authorization, never from https down to http except to one of the
+// insecure development domains in.
+func DefaultHTTPClient(in Insecure) *http.Client {
+	return &http.Client{
+		Timeout: (MaxWait + 30) * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			first, prev := via[0], via[len(via)-1]
+			switch {
+			case len(via) >= 10:
+				return errors.New("stopped after 10 redirects")
+			case first.Method != http.MethodGet:
+				return fmt.Errorf("refusing to follow a redirect of a %s request", first.Method)
+			case first.Header.Get("Authorization") != "" && req.URL.Host != first.URL.Host:
+				return fmt.Errorf("refusing to send credentials to %s after a redirect", req.URL.Host)
+			case req.URL.Scheme == "http" && prev.URL.Scheme != "http" && !in[req.URL.Host]:
+				return fmt.Errorf("refusing a redirect from https to %s", req.URL.Redacted())
+			}
+			return nil
+		},
+	}
 }
 
 // Error is an error response of the API (SPEC §7).

@@ -6,8 +6,8 @@ import (
 	"sort"
 	"time"
 
-	"github.com/LottoLottoLotto/mailmaxxing/internal/client"
 	"github.com/LottoLottoLotto/mailmaxxing/internal/mailbot"
+	"github.com/LottoLottoLotto/mailmaxxing/pkg/protocol"
 )
 
 func (c *cli) knock(ctx context.Context, args []string) error {
@@ -16,11 +16,12 @@ func (c *cli) knock(ctx context.Context, args []string) error {
 	if err := c.parse(f, args, 1, 1); err != nil {
 		return err
 	}
+	in := c.useInsecure(*insecure)
 	a, err := c.agent(f)
 	if err != nil {
 		return err
 	}
-	a.Insecure = client.ParseInsecure(*insecure)
+	a.Insecure = in
 	id, err := a.Knock(ctx, f.args[0])
 	if err != nil {
 		return err
@@ -35,6 +36,7 @@ func (c *cli) knock(ctx context.Context, args []string) error {
 type requestView struct {
 	Address string `json:"address"`
 	mailbot.Request
+	Fingerprint string `json:"fingerprint"`
 }
 
 func (c *cli) requests(ctx context.Context, args []string) error {
@@ -52,7 +54,7 @@ func (c *cli) requests(ctx context.Context, args []string) error {
 	}
 	list := []requestView{}
 	for addr, r := range st.Requests {
-		list = append(list, requestView{Address: addr, Request: r})
+		list = append(list, requestView{Address: addr, Request: r, Fingerprint: r.Fingerprint(addr)})
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].ReceivedAt.Before(list[j].ReceivedAt) })
 	if f.json {
@@ -62,7 +64,7 @@ func (c *cli) requests(ctx context.Context, args []string) error {
 		fmt.Fprintln(c.stdout, "no pending knocks (mmx sync fetches new mail)")
 	}
 	for _, r := range list {
-		fmt.Fprintf(c.stdout, "%s\tknocked %s\tkey %s\n", r.Address, localTime(r.ReceivedAt), r.PublicKey)
+		fmt.Fprintf(c.stdout, "%s\tknocked %s\tfingerprint %s\n", r.Address, localTime(r.ReceivedAt), orDash(r.Fingerprint))
 	}
 	return nil
 }
@@ -77,10 +79,14 @@ func (c *cli) accept(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := a.Accept(ctx, f.args[0], *route); err != nil {
+	contact, err := a.Accept(ctx, f.args[0], *route)
+	if err != nil {
 		return err
 	}
-	return c.done(f, "accepted %s (route %s)", f.args[0], *route)
+	addr, _ := protocol.ParseAddress(f.args[0])
+	fp := contact.Fingerprint(addr.String())
+	return c.doneWith(f, map[string]any{"address": addr.String(), "route": *route, "fingerprint": fp},
+		"accepted %s (route %s)\nfingerprint %s", addr, *route, fp)
 }
 
 func (c *cli) decline(ctx context.Context, args []string) error {
@@ -103,13 +109,15 @@ func (c *cli) decline(ctx context.Context, args []string) error {
 }
 
 type contactView struct {
-	Address    string    `json:"address"`
-	Server     string    `json:"server,omitempty"` // state at the home server: allowed or blocked
-	Route      string    `json:"route,omitempty"`
-	RawToModel bool      `json:"rawToModel,omitempty"`
-	PublicKey  string    `json:"publicKey,omitempty"`
-	PinnedAt   time.Time `json:"pinnedAt,omitzero"`
-	PendingKey string    `json:"pendingKey,omitempty"`
+	Address            string    `json:"address"`
+	Server             string    `json:"server,omitempty"` // state at the home server: allowed or blocked
+	Route              string    `json:"route,omitempty"`
+	RawToModel         bool      `json:"rawToModel,omitempty"`
+	PublicKey          string    `json:"publicKey,omitempty"`
+	Fingerprint        string    `json:"fingerprint,omitempty"`
+	PinnedAt           time.Time `json:"pinnedAt,omitzero"`
+	PendingKey         string    `json:"pendingKey,omitempty"`
+	PendingFingerprint string    `json:"pendingFingerprint,omitempty"`
 }
 
 type knockView struct {
@@ -148,6 +156,7 @@ func (c *cli) contacts(ctx context.Context, args []string) error {
 	for addr, lc := range st.Contacts {
 		v := view(addr)
 		v.PublicKey, v.PinnedAt, v.PendingKey = lc.PublicKey, lc.PinnedAt, lc.PendingKey
+		v.Fingerprint, v.PendingFingerprint = lc.Fingerprint(addr), lc.PendingFingerprint(addr)
 		if !lc.Blocked {
 			v.Route, v.RawToModel = lc.Route, lc.RawToModel
 		}
@@ -174,13 +183,19 @@ func (c *cli) contacts(ctx context.Context, args []string) error {
 		if v.RawToModel {
 			line += " (raw)"
 		}
-		if v.PublicKey != "" {
-			line += "\tkey " + v.PublicKey + " pinned " + localTime(v.PinnedAt)
+		switch {
+		case v.Fingerprint != "":
+			line += "\tfingerprint " + v.Fingerprint + " pinned " + localTime(v.PinnedAt)
+		case v.PublicKey != "":
+			line += "\tkey " + v.PublicKey + " pinned " + localTime(v.PinnedAt) + ", no encryption key (knock again)"
 		}
-		if v.PendingKey != "" {
-			line += "\tKEY CHANGED to " + v.PendingKey + " (mmx trust " + v.Address + ")"
+		switch {
+		case v.PendingFingerprint != "":
+			line += "\tKEYS CHANGED to fingerprint " + v.PendingFingerprint + " (mmx trust " + v.Address + ")"
+		case v.PendingKey != "":
+			line += "\tKEY CHANGED to agent key " + v.PendingKey + " (mmx trust " + v.Address + ")"
 		}
-		fmt.Fprintln(c.stdout, line)
+		fmt.Fprintln(c.stdout, clean(line)) // address and state come from the server
 	}
 	for _, k := range knocks {
 		fmt.Fprintf(c.stdout, "%s\tknocked %s, waiting for accept\n", k.To, localTime(k.SentAt))
@@ -242,22 +257,72 @@ func (c *cli) trust(ctx context.Context, args []string) error {
 	if err := c.parse(f, args, 1, 1); err != nil {
 		return err
 	}
+	b, err := c.bot(f)
+	if err != nil {
+		return err
+	}
+	contact, results, err := b.Trust(ctx, f.args[0])
+	if err != nil && results == nil {
+		return err
+	}
+	addr, _ := protocol.ParseAddress(f.args[0])
+	fp := contact.Fingerprint(addr.String())
+	if results == nil {
+		results = []mailbot.Result{}
+	}
+	if perr := c.doneWith(f, map[string]any{"address": addr.String(), "publicKey": contact.PublicKey, "fingerprint": fp, "replayed": results},
+		"%s: pinned agent key %s\nfingerprint %s", addr, contact.PublicKey, orDash(fp)); perr != nil {
+		return perr
+	}
+	if !f.json {
+		for _, r := range results {
+			c.printResult(r)
+		}
+	}
+	return err
+}
+
+func (c *cli) fingerprint(ctx context.Context, args []string) error {
+	f := c.flags()
+	if err := c.parse(f, args, 0, 1); err != nil {
+		return err
+	}
 	a, err := c.agent(f)
 	if err != nil {
 		return err
 	}
-	key, err := a.Trust(f.args[0])
-	if err != nil {
-		return err
+	addr, fp := a.Address.String(), a.Fingerprint()
+	if len(f.args) == 1 {
+		peer, err := protocol.ParseAddress(f.args[0])
+		if err != nil {
+			return err
+		}
+		addr = peer.String()
+		if fp, err = a.ContactFingerprint(addr); err != nil {
+			return err
+		}
 	}
-	return c.done(f, "%s: pinned key %s", f.args[0], key)
+	if f.json {
+		return c.printJSON(map[string]string{"address": addr, "fingerprint": fp})
+	}
+	fmt.Fprintf(c.stdout, "%s\t%s\n", addr, fp)
+	return nil
 }
 
 // done reports a successful action as a sentence, or as {"ok": true, "message": …}.
 func (c *cli) done(f *flags, format string, args ...any) error {
+	return c.doneWith(f, nil, format, args...)
+}
+
+// doneWith is done with extra fields in the JSON form.
+func (c *cli) doneWith(f *flags, fields map[string]any, format string, args ...any) error {
 	msg := fmt.Sprintf(format, args...)
 	if f.json {
-		return c.printJSON(map[string]any{"ok": true, "message": msg})
+		out := map[string]any{"ok": true, "message": msg}
+		for k, v := range fields {
+			out[k] = v
+		}
+		return c.printJSON(out)
 	}
 	fmt.Fprintln(c.stdout, msg)
 	return nil

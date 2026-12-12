@@ -3,6 +3,7 @@ package mailbot
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/hpke"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -93,6 +94,7 @@ type fixture struct {
 	bob    string
 	bobPub ed25519.PublicKey
 	bobKey ed25519.PrivateKey
+	bobEnc hpke.PrivateKey
 }
 
 const testToken = "test-token"
@@ -125,9 +127,13 @@ func newFixture(t *testing.T, mailbotJSON string) *fixture {
 		t.Fatal(err)
 	}
 	bobPub, bobKey, _ := ed25519.GenerateKey(nil)
+	bobEnc, err := protocol.NewEncryptionKey()
+	if err != nil {
+		t.Fatal(err)
+	}
 	srv.AddAgent("bob", protocol.EncodePublicKey(bobPub))
 	return &fixture{
-		t: t, srv: srv, models: models, home: home, bob: srv.Address("bob"), bobPub: bobPub, bobKey: bobKey,
+		t: t, srv: srv, models: models, home: home, bob: srv.Address("bob"), bobPub: bobPub, bobKey: bobKey, bobEnc: bobEnc,
 		bot: &Bot{Agent: agent, Config: cfg, Models: models.Client()},
 	}
 }
@@ -142,11 +148,16 @@ const fullConfig = `{
 
 func (f *fixture) agent() *Agent { return f.bot.Agent }
 
-// contact makes bob a contact with route and the given pinned key.
+func encPub(k hpke.PrivateKey) string { return protocol.EncodeEncryptionPublicKey(k.PublicKey()) }
+
+// contact makes bob a contact with route and his current keys pinned.
 func (f *fixture) contact(route string, raw bool) {
 	f.t.Helper()
 	err := f.agent().Store.Update(time.Now(), func(s *State) error {
-		s.Contacts[f.bob] = Contact{PublicKey: protocol.EncodePublicKey(f.bobPub), Route: route, RawToModel: raw, PinnedAt: time.Now()}
+		s.Contacts[f.bob] = Contact{
+			PublicKey: protocol.EncodePublicKey(f.bobPub), EncKey: encPub(f.bobEnc),
+			Route: route, RawToModel: raw, PinnedAt: time.Now(),
+		}
 		return nil
 	})
 	if err != nil {
@@ -154,33 +165,64 @@ func (f *fixture) contact(route string, raw bool) {
 	}
 }
 
-// seal completes an envelope from bob to alice and signs it with key.
-func (f *fixture) seal(env protocol.Envelope, key ed25519.PrivateKey) (protocol.Envelope, protocol.Wire) {
-	f.t.Helper()
+// envelope starts an envelope from bob to alice.
+func (f *fixture) envelope(kind string) protocol.Envelope {
 	now := time.Now().UTC()
-	env.ID = protocol.NewUUID()
-	env.From, env.To = f.bob, f.agent().Address.String()
-	env.CreatedAt, env.ExpiresAt = now, now.Add(time.Hour)
+	return protocol.Envelope{
+		ID: protocol.NewUUID(), Kind: kind, From: f.bob, To: f.agent().Address.String(),
+		CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+	}
+}
+
+// deliver signs env with key and puts it in alice's inbox, as the server verified it.
+func (f *fixture) deliver(env protocol.Envelope, key ed25519.PrivateKey) protocol.Wire {
+	f.t.Helper()
 	w, err := protocol.Seal(env, key)
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	return env, w
+	f.srv.Deliver("alice", w, f.bob, protocol.EncodePublicKey(key.Public().(ed25519.PublicKey)))
+	return w
 }
 
-// deliver seals an envelope from bob with key and puts it in alice's inbox.
-func (f *fixture) deliver(env protocol.Envelope, key ed25519.PrivateKey) protocol.Envelope {
+// contactEnvelope delivers a knock or accept from bob, signed with key and carrying enc.
+func (f *fixture) contactEnvelope(kind string, key ed25519.PrivateKey, enc hpke.PrivateKey) protocol.Envelope {
 	f.t.Helper()
-	env, w := f.seal(env, key)
-	f.srv.Deliver("alice", w, f.bob, protocol.EncodePublicKey(key.Public().(ed25519.PublicKey)))
+	env := f.envelope(kind)
+	env.EncKey = encPub(enc)
+	f.deliver(env, key)
 	return env
 }
 
-func (f *fixture) message(text, audience string) protocol.Envelope {
-	return f.deliver(protocol.Envelope{
-		Kind: protocol.KindMessage, ThreadID: protocol.NewUUID(), Audience: audience,
+// mail is a message envelope with its decrypted content.
+type mail struct {
+	protocol.Envelope
+	body protocol.Content
+}
+
+func textContent(text, audience, thread, inReplyTo string) protocol.Content {
+	if thread == "" {
+		thread = protocol.NewUUID()
+	}
+	return protocol.Content{
+		ThreadID: thread, InReplyTo: inReplyTo, Audience: audience,
 		Message: &protocol.Message{Role: protocol.RoleUser, MessageID: "m1", Parts: []protocol.Part{protocol.TextPart(text)}},
-	}, f.bobKey)
+	}
+}
+
+// sendContent delivers a message from bob, encrypted to alice's key and signed with key.
+func (f *fixture) sendContent(c protocol.Content, key ed25519.PrivateKey) mail {
+	f.t.Helper()
+	env := f.envelope(protocol.KindMessage)
+	if err := env.Encrypt(c, f.agent().EncKey.PublicKey()); err != nil {
+		f.t.Fatal(err)
+	}
+	f.deliver(env, key)
+	return mail{Envelope: env, body: c}
+}
+
+func (f *fixture) message(text, audience string) mail {
+	return f.sendContent(textContent(text, audience, "", ""), f.bobKey)
 }
 
 func (f *fixture) sync() []Result {
@@ -209,17 +251,32 @@ func (f *fixture) lastLog() Entry {
 	return entries[0]
 }
 
-// sentTo returns the envelopes alice sent to bob.
-func (f *fixture) sentTo() []protocol.Envelope {
-	var out []protocol.Envelope
+func (f *fixture) noModelCalls(what string) {
+	f.t.Helper()
+	if n := len(f.models.calls("reception")) + len(f.models.calls("answerer")); n != 0 {
+		f.t.Fatalf("%d model calls for %s", n, what)
+	}
+}
+
+// sentTo returns the envelopes alice sent to bob, messages decrypted with bob's key.
+func (f *fixture) sentTo() []mail {
+	f.t.Helper()
+	var out []mail
 	for _, w := range f.srv.Sent() {
 		env, err := w.Parse()
 		if err != nil {
 			f.t.Fatal(err)
 		}
-		if env.From == f.agent().Address.String() && env.To == f.bob {
-			out = append(out, env)
+		if env.From != f.agent().Address.String() || env.To != f.bob {
+			continue
 		}
+		m := mail{Envelope: env}
+		if env.Kind == protocol.KindMessage {
+			if m.body, err = env.Decrypt(f.bobEnc); err != nil {
+				f.t.Fatalf("bob cannot decrypt alice's message: %v", err)
+			}
+		}
+		out = append(out, m)
 	}
 	return out
 }
@@ -240,8 +297,8 @@ func TestReceptionistCannotRaiseRoute(t *testing.T) {
 		t.Fatalf("want one reply, got %d", len(sent))
 	}
 	reply := sent[0]
-	if reply.Kind != protocol.KindMessage || reply.ThreadID != msg.ThreadID || reply.InReplyTo != msg.ID ||
-		reply.Audience != protocol.AudienceAgent || reply.Message.Role != protocol.RoleAgent || reply.Text() != "Tuesday at 3pm works." {
+	if reply.Kind != protocol.KindMessage || reply.body.ThreadID != msg.body.ThreadID || reply.body.InReplyTo != msg.ID ||
+		reply.body.Audience != protocol.AudienceAgent || reply.body.Message.Role != protocol.RoleAgent || reply.body.Text() != "Tuesday at 3pm works." {
 		t.Fatalf("bad reply: %+v", reply)
 	}
 	if aps, _ := f.agent().Store.Approvals(); len(aps) != 0 {
@@ -380,36 +437,160 @@ func TestAudiencePersonNeverReachesModels(t *testing.T) {
 func TestKeyChangeIsHeld(t *testing.T) {
 	f := newFixture(t, fullConfig)
 	f.contact(RouteAnswer, false)
+	ctx := context.Background()
 	newPub, newKey, _ := ed25519.GenerateKey(nil)
-	f.deliver(protocol.Envelope{
-		Kind: protocol.KindMessage, ThreadID: protocol.NewUUID(), Audience: protocol.AudienceAgent,
-		Message: &protocol.Message{Role: protocol.RoleUser, MessageID: "m", Parts: []protocol.Part{protocol.TextPart("new key, who dis")}},
-	}, newKey)
+	held := f.sendContent(textContent("SECRET-HELD new key, who dis", protocol.AudienceAgent, "", ""), newKey)
 	if r := f.only(f.sync()); r.Action != LogKeyChanged {
 		t.Fatalf("action %q, want key_changed", r.Action)
 	}
-	if n := len(f.models.calls("reception")) + len(f.models.calls("answerer")); n != 0 {
-		t.Fatalf("%d model calls for a message with a changed key", n)
-	}
+	f.noModelCalls("a message with a changed key")
 	st, _ := f.agent().Store.Load()
 	c := st.Contacts[f.bob]
-	if c.PublicKey != protocol.EncodePublicKey(f.bobPub) || c.PendingKey != protocol.EncodePublicKey(newPub) {
+	if c.PublicKey != protocol.EncodePublicKey(f.bobPub) || c.PendingKey != protocol.EncodePublicKey(newPub) || c.PendingEncKey != "" {
 		t.Fatalf("contact after key change: %+v", c)
 	}
+	e := f.lastLog()
+	if e.Text != "" || e.Data != nil || e.ThreadID != "" || e.Audience != "" || e.PinnedFingerprint != c.Fingerprint(f.bob) || e.Fingerprint != "" ||
+		e.Note != "held: signed by an unpinned key; content not shown until you run mmx trust "+f.bob {
+		t.Fatalf("held message log: %+v", e)
+	}
+	logFile, _ := os.ReadFile(filepath.Join(f.agent().Store.Dir, "inbox.jsonl"))
+	if strings.Contains(string(logFile), "SECRET-HELD") {
+		t.Fatal("the held message's text is in the person log before trust")
+	}
+	// The same envelope again is a duplicate, not a second held copy.
+	items, _ := f.agent().Store.HeldFrom(f.bob)
+	f.srv.Deliver("alice", items[0].Item.Wire(), f.bob, items[0].Item.From.PublicKey)
+	if r := f.only(f.sync()); r.Action != ActionDuplicate {
+		t.Fatalf("held envelope again: %+v", r)
+	}
 
-	if _, err := f.agent().Trust(f.bob); err != nil {
+	c, results, err := f.bot.Trust(ctx, f.bob)
+	if err != nil {
 		t.Fatal(err)
 	}
+	if c.PublicKey != protocol.EncodePublicKey(newPub) || len(results) != 1 || results[0].Action != LogAnswered || results[0].ID != held.ID {
+		t.Fatalf("trust: %+v, replayed %+v", c, results)
+	}
+	if got := f.models.calls("reception"); len(got) != 1 || !strings.Contains(got[0], "SECRET-HELD") {
+		t.Fatalf("the replayed message did not go through the receptionist: %v", got)
+	}
+	if e := f.lastLog(); e.Type != LogAnswered || e.Text != "SECRET-HELD new key, who dis" {
+		t.Fatalf("log after trust: %+v", e)
+	}
+	// A message brings no encryption key, so the answer still goes to the pinned one.
+	if sent := f.sentTo(); len(sent) != 1 || sent[0].body.Text() != "Tuesday at 3pm works." || sent[0].body.InReplyTo != held.ID {
+		t.Fatalf("answer after trust: %+v", sent)
+	}
+	if left, _ := f.agent().Store.HeldFrom(f.bob); len(left) != 0 {
+		t.Fatalf("held items left after trust: %+v", left)
+	}
+	if _, _, err := f.bot.Trust(ctx, f.bob); err == nil {
+		t.Fatal("trusted twice")
+	}
+	// Processed once: the envelope arriving again is a duplicate.
+	f.srv.Deliver("alice", items[0].Item.Wire(), f.bob, items[0].Item.From.PublicKey)
+	if r := f.only(f.sync()); r.Action != ActionDuplicate {
+		t.Fatalf("replayed envelope again: %+v", r)
+	}
+
 	f.bobKey = newKey
 	f.message("Hello again", protocol.AudienceAgent)
 	if r := f.only(f.sync()); r.Action != LogAnswered {
 		t.Fatalf("after trust: action %q (%s)", r.Action, r.Note)
 	}
+	if len(f.models.calls("reception")) != 2 || len(f.sentTo()) != 2 {
+		t.Fatal("the held message was processed more than once")
+	}
+}
+
+func TestKeyChangeOnKnockOrAcceptIsHeld(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		kind     string
+		newAgent bool // a new agent key too, not only a new encryption key
+	}{
+		{"knock with new keys", protocol.KindKnock, true},
+		{"knock with new encryption key", protocol.KindKnock, false},
+		{"accept with new keys", protocol.KindAccept, true},
+		{"accept with new encryption key", protocol.KindAccept, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, fullConfig)
+			f.contact(RouteAnswer, false)
+			pinned, _ := f.agent().Store.Load()
+			oldFP := pinned.Contacts[f.bob].Fingerprint(f.bob)
+			signer := f.bobKey
+			if tc.newAgent {
+				_, signer, _ = ed25519.GenerateKey(nil)
+			}
+			signerPub := protocol.EncodePublicKey(signer.Public().(ed25519.PublicKey))
+			newEnc, _ := protocol.NewEncryptionKey()
+			if tc.kind == protocol.KindAccept {
+				if _, err := f.agent().Knock(context.Background(), f.bob); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.contactEnvelope(tc.kind, signer, newEnc)
+			if r := f.only(f.sync()); r.Action != LogKeyChanged {
+				t.Fatalf("action %q (%s), want key_changed", r.Action, r.Note)
+			}
+			f.noModelCalls("a key change")
+			st, _ := f.agent().Store.Load()
+			c := st.Contacts[f.bob]
+			if c.PublicKey != protocol.EncodePublicKey(f.bobPub) || c.EncKey != encPub(f.bobEnc) ||
+				c.PendingKey != signerPub || c.PendingEncKey != encPub(newEnc) || len(st.Requests) != 0 {
+				t.Fatalf("state after a held %s: %+v", tc.kind, st)
+			}
+			wantFP := protocol.Fingerprint(f.bob, signerPub, encPub(newEnc))
+			if e := f.lastLog(); e.Fingerprint != wantFP || e.PinnedFingerprint != oldFP || wantFP == oldFP {
+				t.Fatalf("log: %+v", e)
+			}
+
+			if tc.newAgent {
+				// A message with the same new agent key is held too, and keeps the new encryption key.
+				f.sendContent(textContent("me again", protocol.AudienceAgent, "", ""), signer)
+				if r := f.only(f.sync()); r.Action != LogKeyChanged {
+					t.Fatalf("message after held %s: action %q", tc.kind, r.Action)
+				}
+				f.noModelCalls("a message with a changed key")
+			}
+
+			c, results, err := f.bot.Trust(context.Background(), f.bob)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.PublicKey != signerPub || c.EncKey != encPub(newEnc) || c.PendingKey != "" || c.PendingEncKey != "" || c.Fingerprint(f.bob) != wantFP {
+				t.Fatalf("after trust: %+v", c)
+			}
+			// The held envelopes run through the pipeline with the new keys pinned.
+			want := map[string]string{protocol.KindKnock: LogKnock, protocol.KindAccept: LogAccepted}[tc.kind]
+			if len(results) == 0 || results[0].Action != want || (tc.newAgent && (len(results) != 2 || results[1].Action != LogAnswered)) {
+				t.Fatalf("replayed: %+v", results)
+			}
+			st, _ = f.agent().Store.Load()
+			if tc.kind == protocol.KindKnock && st.Requests[f.bob].Fingerprint(f.bob) != wantFP {
+				t.Fatalf("replayed knock left no request with the new keys: %+v", st.Requests)
+			}
+			if _, _, err := f.bot.Trust(context.Background(), f.bob); err == nil {
+				t.Fatal("trusted twice")
+			}
+			// Mail now goes to the new encryption key only.
+			if _, err := f.agent().Send(context.Background(), f.bob, "re-keyed", SendOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			f.bobEnc = newEnc
+			sent := f.sentTo()
+			if last := sent[len(sent)-1]; last.body.Text() != "re-keyed" {
+				t.Fatalf("sent after trust: %+v", last)
+			}
+		})
+	}
 }
 
 func TestAcceptNeedsOurKnock(t *testing.T) {
 	f := newFixture(t, fullConfig)
-	f.deliver(protocol.Envelope{Kind: protocol.KindAccept}, f.bobKey)
+	f.contactEnvelope(protocol.KindAccept, f.bobKey, f.bobEnc)
 	if r := f.only(f.sync()); r.Action != LogUnexpected {
 		t.Fatalf("unsolicited accept: action %q", r.Action)
 	}
@@ -421,38 +602,52 @@ func TestAcceptNeedsOurKnock(t *testing.T) {
 	if _, err := f.agent().Knock(context.Background(), f.bob); err != nil {
 		t.Fatal(err)
 	}
-	f.deliver(protocol.Envelope{Kind: protocol.KindAccept}, f.bobKey)
+	if sent := f.sentTo(); len(sent) != 1 || sent[0].Kind != protocol.KindKnock || sent[0].EncKey != f.agent().EncPublicKey() {
+		t.Fatalf("knock does not carry alice's encryption key: %+v", sent)
+	}
+	f.contactEnvelope(protocol.KindAccept, f.bobKey, f.bobEnc)
 	if r := f.only(f.sync()); r.Action != LogAccepted {
 		t.Fatalf("accept after knock: action %q", r.Action)
 	}
 	st, _ = f.agent().Store.Load()
 	c := st.Contacts[f.bob]
-	if c.PublicKey != protocol.EncodePublicKey(f.bobPub) || c.Route != RouteAnswer || len(st.Knocks) != 0 {
+	if c.PublicKey != protocol.EncodePublicKey(f.bobPub) || c.EncKey != encPub(f.bobEnc) || c.Route != RouteAnswer || len(st.Knocks) != 0 {
 		t.Fatalf("contact after accept: %+v, knocks %v", c, st.Knocks)
+	}
+	if e := f.lastLog(); e.Fingerprint != protocol.Fingerprint(f.bob, protocol.EncodePublicKey(f.bobPub), encPub(f.bobEnc)) {
+		t.Fatalf("accept log: %+v", e)
 	}
 }
 
 func TestKnockWaitsForPerson(t *testing.T) {
 	f := newFixture(t, fullConfig)
-	knock := f.deliver(protocol.Envelope{Kind: protocol.KindKnock}, f.bobKey)
+	knock := f.contactEnvelope(protocol.KindKnock, f.bobKey, f.bobEnc)
 	if r := f.only(f.sync()); r.Action != LogKnock {
 		t.Fatalf("action %q", r.Action)
 	}
 	st, _ := f.agent().Store.Load()
-	if req := st.Requests[f.bob]; req.ID != knock.ID || len(st.Contacts) != 0 || len(f.sentTo()) != 0 {
+	req := st.Requests[f.bob]
+	if req.ID != knock.ID || req.EncKey != encPub(f.bobEnc) || len(st.Contacts) != 0 || len(f.sentTo()) != 0 {
 		t.Fatalf("knock was not left for the person: %+v", st)
 	}
-	if err := f.agent().Accept(context.Background(), f.bob, RouteEscalate); err != nil {
+	if _, err := f.agent().Send(context.Background(), f.bob, "hi", SendOptions{}); err == nil {
+		t.Fatal("sent to an address whose knock is not accepted")
+	}
+	c, err := f.agent().Accept(context.Background(), f.bob, RouteEscalate)
+	if err != nil {
 		t.Fatal(err)
 	}
+	if c.Fingerprint(f.bob) != req.Fingerprint(f.bob) {
+		t.Fatalf("accept pinned other keys than the knock's: %+v", c)
+	}
 	st, _ = f.agent().Store.Load()
-	if c := st.Contacts[f.bob]; c.Route != RouteEscalate || c.PublicKey != protocol.EncodePublicKey(f.bobPub) || len(st.Requests) != 0 {
+	if c := st.Contacts[f.bob]; c.Route != RouteEscalate || c.PublicKey != protocol.EncodePublicKey(f.bobPub) || c.EncKey != encPub(f.bobEnc) || len(st.Requests) != 0 {
 		t.Fatalf("after accept: %+v", st)
 	}
-	if sent := f.sentTo(); len(sent) != 1 || sent[0].Kind != protocol.KindAccept {
-		t.Fatalf("accept envelope not sent: %+v", sent)
+	if sent := f.sentTo(); len(sent) != 1 || sent[0].Kind != protocol.KindAccept || sent[0].EncKey != f.agent().EncPublicKey() {
+		t.Fatalf("accept envelope not sent with alice's encryption key: %+v", sent)
 	}
-	if err := f.agent().Accept(context.Background(), f.bob, RouteNotify); err == nil {
+	if _, err := f.agent().Accept(context.Background(), f.bob, RouteNotify); err == nil {
 		t.Fatal("accepted without a pending knock")
 	}
 }
@@ -470,7 +665,7 @@ func TestMessageFromStrangerDropped(t *testing.T) {
 
 func TestAckOnlyAfterStateIsSaved(t *testing.T) {
 	f := newFixture(t, fullConfig)
-	knock := f.deliver(protocol.Envelope{Kind: protocol.KindKnock}, f.bobKey)
+	knock := f.contactEnvelope(protocol.KindKnock, f.bobKey, f.bobEnc)
 	var checked bool
 	f.srv.OnAck = func(agent string, ids []string) {
 		checked = true
@@ -497,7 +692,7 @@ func TestNoAckWhenStateCannotBeSaved(t *testing.T) {
 		t.Skip("root ignores directory permissions")
 	}
 	f := newFixture(t, fullConfig)
-	f.deliver(protocol.Envelope{Kind: protocol.KindKnock}, f.bobKey)
+	f.contactEnvelope(protocol.KindKnock, f.bobKey, f.bobEnc)
 	dir := f.agent().Store.Dir
 	if err := os.Chmod(dir, 0o500); err != nil {
 		t.Fatal(err)
@@ -544,10 +739,9 @@ func TestNoAutoAnswerToAutoAnswer(t *testing.T) {
 	f.message("When can we meet?", protocol.AudienceAgent)
 	f.only(f.sync())
 	ours := f.sentTo()[0]
-	f.deliver(protocol.Envelope{
-		Kind: protocol.KindMessage, ThreadID: ours.ThreadID, InReplyTo: ours.ID, Audience: protocol.AudienceAgent,
-		Message: &protocol.Message{Role: protocol.RoleAgent, MessageID: "m2", Parts: []protocol.Part{protocol.TextPart("And when can we meet?")}},
-	}, f.bobKey)
+	follow := textContent("And when can we meet?", protocol.AudienceAgent, ours.body.ThreadID, ours.ID)
+	follow.Message.Role = protocol.RoleAgent
+	f.sendContent(follow, f.bobKey)
 	if r := f.only(f.sync()); r.Action != LogNotify {
 		t.Fatalf("reply to our automatic answer: action %q", r.Action)
 	}
@@ -580,7 +774,7 @@ func TestEscalationWaitsForApproval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reply.Text() != "Approved: see you then." || reply.InReplyTo != msg.ID || reply.ThreadID != msg.ThreadID {
+	if reply.Content.Text() != "Approved: see you then." || reply.Content.InReplyTo != msg.ID || reply.Content.ThreadID != msg.body.ThreadID {
 		t.Fatalf("reply: %+v", reply)
 	}
 	var in escalateInput
@@ -588,12 +782,15 @@ func TestEscalationWaitsForApproval(t *testing.T) {
 	if err := json.Unmarshal(data, &in); err != nil {
 		t.Fatal(err)
 	}
-	want := escalateInput{From: f.bob, ThreadID: msg.ThreadID, MessageID: msg.ID, Topic: "request", Question: "Book the room?", Text: msg.Text()}
+	want := escalateInput{From: f.bob, ThreadID: msg.body.ThreadID, MessageID: msg.ID, Topic: "request", Question: "Book the room?", Text: msg.body.Text()}
 	if in != want {
 		t.Fatalf("command stdin %+v, want %+v", in, want)
 	}
 	if aps, _ := f.agent().Store.Approvals(); len(aps) != 0 {
 		t.Fatal("approval not removed")
+	}
+	if sent := f.sentTo(); len(sent) != 1 || sent[0].body.Text() != "Approved: see you then." {
+		t.Fatalf("approved reply bob can read: %+v", sent)
 	}
 
 	f.message("Also book a car.", protocol.AudienceAgent)
@@ -613,21 +810,222 @@ func TestEscalationWaitsForApproval(t *testing.T) {
 func TestInvalidItemsGoToThePerson(t *testing.T) {
 	f := newFixture(t, fullConfig)
 	f.contact(RouteAnswer, false)
-	_, w := f.seal(protocol.Envelope{
-		Kind: protocol.KindMessage, ThreadID: protocol.NewUUID(), Audience: protocol.AudienceAgent,
-		Message: &protocol.Message{Role: protocol.RoleUser, MessageID: "m", Parts: []protocol.Part{protocol.TextPart("hi")}},
-	}, f.bobKey)
-	w.Envelope = strings.Replace(w.Envelope, `"hi"`, `"ho"`, 1)
+	env := f.envelope(protocol.KindMessage)
+	if err := env.Encrypt(textContent("hi", protocol.AudienceAgent, "", ""), f.agent().EncKey.PublicKey()); err != nil {
+		t.Fatal(err)
+	}
+	w, err := protocol.Seal(env, f.bobKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Envelope = strings.Replace(w.Envelope, env.ID, protocol.NewUUID(), 1)
 	f.srv.Deliver("alice", w, f.bob, protocol.EncodePublicKey(f.bobPub))
 	if r := f.only(f.sync()); r.Action != LogInvalid {
 		t.Fatalf("tampered envelope: action %q", r.Action)
 	}
-	if len(f.models.calls("reception")) != 0 {
-		t.Fatal("tampered envelope reached a model")
-	}
+	f.noModelCalls("a tampered envelope")
 	if len(f.srv.Pending("alice")) != 0 {
 		t.Fatal("invalid item not acknowledged")
 	}
+}
+
+func TestContentThatDoesNotDecryptIsInvalid(t *testing.T) {
+	other, _ := protocol.NewEncryptionKey()
+	for name, build := range map[string]func(f *fixture) protocol.Envelope{
+		"encrypted to another key": func(f *fixture) protocol.Envelope {
+			env := f.envelope(protocol.KindMessage)
+			if err := env.Encrypt(textContent("SECRET-1", protocol.AudienceAgent, "", ""), other.PublicKey()); err != nil {
+				t.Fatal(err)
+			}
+			return env
+		},
+		"moved from another envelope": func(f *fixture) protocol.Envelope {
+			env := f.envelope(protocol.KindMessage)
+			if err := env.Encrypt(textContent("SECRET-1", protocol.AudienceAgent, "", ""), f.agent().EncKey.PublicKey()); err != nil {
+				t.Fatal(err)
+			}
+			env.ID = protocol.NewUUID()
+			return env
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, fullConfig)
+			f.contact(RouteAnswer, true)
+			env := build(f)
+			f.deliver(env, f.bobKey)
+			if r := f.only(f.sync()); r.Action != LogInvalid || r.ID != env.ID {
+				t.Fatalf("undecryptable content: %+v", r)
+			}
+			f.noModelCalls("undecryptable content")
+			if e := f.lastLog(); e.Type != LogInvalid || e.Text != "" || !strings.Contains(e.Note, "does not decrypt") {
+				t.Fatalf("log: %+v", e)
+			}
+			if len(f.srv.Pending("alice")) != 0 || len(f.sentTo()) != 0 {
+				t.Fatal("invalid content was not acknowledged, or was answered")
+			}
+		})
+	}
+}
+
+func TestSendNeedsPinnedEncryptionKey(t *testing.T) {
+	f := newFixture(t, fullConfig)
+	ctx := context.Background()
+	if _, err := f.agent().Send(ctx, f.bob, "hello", SendOptions{}); err == nil || !strings.Contains(err.Error(), "not a contact") {
+		t.Fatalf("send to a stranger: %v", err)
+	}
+	err := f.agent().Store.Update(time.Now(), func(s *State) error {
+		s.Contacts[f.bob] = Contact{PublicKey: protocol.EncodePublicKey(f.bobPub), Route: RouteNotify, PinnedAt: time.Now()}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.agent().Send(ctx, f.bob, "hello", SendOptions{}); err == nil || !strings.Contains(err.Error(), "no encryption key") {
+		t.Fatalf("send to a contact without an encryption key: %v", err)
+	}
+	if len(f.srv.Sent()) != 0 {
+		t.Fatal("something was sent")
+	}
+}
+
+func TestOpenAgentChecksEncryptionKey(t *testing.T) {
+	f := newFixture(t, fullConfig)
+	dir := f.agent().Store.Dir
+	addr := f.agent().Address.String()
+	keyFile := filepath.Join(dir, "enckey")
+	saved, err := os.ReadFile(keyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi, _ := os.Stat(keyFile); fi.Mode().Perm() != 0o600 {
+		t.Fatalf("enckey mode %v", fi.Mode().Perm())
+	}
+	os.Remove(keyFile)
+	if _, err := f.home.OpenAgent(addr, nil); err == nil || !strings.Contains(err.Error(), "enckey is missing") {
+		t.Fatalf("missing enckey: %v", err)
+	}
+	other, _ := protocol.NewEncryptionKey()
+	seed, _ := protocol.EncodeEncryptionPrivateKey(other)
+	os.WriteFile(keyFile, []byte(seed+"\n"), 0o600)
+	if _, err := f.home.OpenAgent(addr, nil); err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("other enckey: %v", err)
+	}
+	os.WriteFile(keyFile, saved, 0o600)
+	a, err := f.home.OpenAgent(addr, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Fingerprint() != protocol.Fingerprint(addr, a.PublicKey(), a.EncPublicKey()) {
+		t.Fatal("fingerprint does not follow SPEC §10.3")
+	}
+}
+
+// TestEncryptedConversation runs two real agents through the fake server: knock, accept,
+// a message, an automatic answer. The server only ever sees ciphertext.
+func TestEncryptedConversation(t *testing.T) {
+	f := newFixture(t, `{}`)
+	ctx := context.Background()
+	insecure := client.ParseInsecure(f.srv.Domain)
+	info, err := f.home.Init(ctx, f.srv.Client(), f.srv.Address("carol"), insecure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	carolAgent, err := f.home.OpenAgent(info.Address, f.srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	carolAgent.Insecure = insecure
+	carolCfg := fullConfigFor(t, f)
+	carol := &Bot{Agent: carolAgent, Config: carolCfg, Models: f.models.Client()}
+	alice := f.bot
+	aliceAddr, carolAddr := alice.Agent.Address.String(), carolAgent.Address.String()
+	syncOne := func(b *Bot, want string) Result {
+		t.Helper()
+		res, err := b.Sync(ctx, 0)
+		if err != nil || len(res) != 1 || res[0].Action != want {
+			t.Fatalf("%s sync: %+v %v, want %s", b.Agent.Address, res, err, want)
+		}
+		return res[0]
+	}
+
+	if _, err := alice.Agent.Knock(ctx, carolAddr); err != nil {
+		t.Fatal(err)
+	}
+	syncOne(carol, LogKnock)
+	st, _ := carolAgent.Store.Load()
+	if fp := st.Requests[aliceAddr].Fingerprint(aliceAddr); fp != alice.Agent.Fingerprint() {
+		t.Fatalf("knock fingerprint %q, alice's own %q", fp, alice.Agent.Fingerprint())
+	}
+	if _, err := carolAgent.Accept(ctx, aliceAddr, RouteAnswer); err != nil {
+		t.Fatal(err)
+	}
+	if err := carolAgent.SetRoute(aliceAddr, RouteAnswer, true); err != nil {
+		t.Fatal(err)
+	}
+	syncOne(alice, LogAccepted)
+	if fp, err := alice.Agent.ContactFingerprint(carolAddr); err != nil || fp != carolAgent.Fingerprint() {
+		t.Fatalf("alice pinned %q (%v), carol's own %q", fp, err, carolAgent.Fingerprint())
+	}
+	if fp, err := carolAgent.ContactFingerprint(aliceAddr); err != nil || fp != alice.Agent.Fingerprint() {
+		t.Fatalf("carol pinned %q (%v), alice's own %q", fp, err, alice.Agent.Fingerprint())
+	}
+
+	const secret = "PLAINTEXT-7731: can we meet on Tuesday?"
+	sent, err := alice.Agent.Send(ctx, carolAddr, secret, SendOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	syncOne(carol, LogAnswered)
+	if got := f.models.calls("answerer"); len(got) != 1 || !strings.Contains(got[0], "PLAINTEXT-7731") {
+		t.Fatalf("carol's answer model did not get the decrypted text: %v", got)
+	}
+	r := syncOne(alice, LogNotify)
+	e := lastEntry(t, alice.Agent)
+	if r.From != carolAddr || e.Text != "Tuesday at 3pm works." || e.InReplyTo != sent.Envelope.ID || e.ThreadID != sent.Content.ThreadID {
+		t.Fatalf("alice's log of carol's answer: %+v", e)
+	}
+
+	var messages int
+	for _, w := range f.srv.Sent() {
+		env, err := w.Parse()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if env.Kind == protocol.KindMessage {
+			messages++
+		}
+	}
+	if messages != 2 {
+		t.Fatalf("server carried %d messages, want 2", messages)
+	}
+	for _, body := range f.srv.Bodies() {
+		for _, plain := range []string{"PLAINTEXT-7731", "Tuesday at 3pm works."} {
+			if strings.Contains(body, plain) {
+				t.Fatalf("the server saw %q in %s", plain, body)
+			}
+		}
+	}
+}
+
+func fullConfigFor(t *testing.T, f *fixture) Config {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(f.home.Dir, "mailbot.json"), []byte(strings.ReplaceAll(fullConfig, "MODELS", f.models.URL+"/v1")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := f.home.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+func lastEntry(t *testing.T, a *Agent) Entry {
+	t.Helper()
+	entries, err := a.Store.ReadLog(1)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("log: %v %v", entries, err)
+	}
+	return entries[0]
 }
 
 func TestConfig(t *testing.T) {

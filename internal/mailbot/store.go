@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/LottoLottoLotto/mailmaxxing/pkg/protocol"
 )
 
 // Routes, ordered: a model may only move a message toward notify (SPEC §10.2).
@@ -35,24 +37,53 @@ func minRoute(a, b string) string {
 }
 
 // Contact is one entry of contacts.json: someone this agent accepted, or who accepted it.
+// PublicKey and EncKey are the agent key and encryption key pinned when the contact was
+// made (SPEC §10.3); messages to the contact are encrypted to EncKey.
 type Contact struct {
 	PublicKey  string    `json:"publicKey,omitempty"`
+	EncKey     string    `json:"encKey,omitempty"`
 	Route      string    `json:"route,omitempty"`
 	RawToModel bool      `json:"rawToModel,omitempty"`
 	PinnedAt   time.Time `json:"pinnedAt,omitzero"`
 	Blocked    bool      `json:"blocked,omitempty"`
-	// PendingKey is a new key seen on held mail, waiting for the person to trust it.
-	PendingKey string `json:"pendingKey,omitempty"`
+	// PendingKey and PendingEncKey are new keys seen on held mail, waiting for the person
+	// to trust them. A held message carries no encryption key, so PendingEncKey may be empty.
+	PendingKey    string `json:"pendingKey,omitempty"`
+	PendingEncKey string `json:"pendingEncKey,omitempty"`
 }
 
 // Active reports whether mail from the contact is handled at all.
 func (c Contact) Active() bool { return !c.Blocked && c.PublicKey != "" && ValidRoute(c.Route) }
 
-// Request is a received knock waiting for the person's decision (requests.json).
+// Fingerprint is the fingerprint of the pinned keys, or "" when they are not both known.
+func (c Contact) Fingerprint(address string) string {
+	return fingerprint(address, c.PublicKey, c.EncKey)
+}
+
+// PendingFingerprint is the fingerprint of a held key change that came with both keys.
+func (c Contact) PendingFingerprint(address string) string {
+	return fingerprint(address, c.PendingKey, c.PendingEncKey)
+}
+
+func fingerprint(address, agentKey, encKey string) string {
+	if agentKey == "" || encKey == "" {
+		return ""
+	}
+	return protocol.Fingerprint(address, agentKey, encKey)
+}
+
+// Request is a received knock waiting for the person's decision (requests.json), with the
+// keys it came with, which accepting pins.
 type Request struct {
 	ID         string    `json:"id"`
 	PublicKey  string    `json:"publicKey"`
+	EncKey     string    `json:"encKey"`
 	ReceivedAt time.Time `json:"receivedAt"`
+}
+
+// Fingerprint is the fingerprint of the knocker's keys.
+func (r Request) Fingerprint(address string) string {
+	return fingerprint(address, r.PublicKey, r.EncKey)
 }
 
 // SentKnock is a knock this agent sent and that was not accepted yet (knocks.json).
@@ -278,7 +309,11 @@ type Entry struct {
 	Approval  string            `json:"approval,omitempty"`
 	PublicKey string            `json:"publicKey,omitempty"`
 	PinnedKey string            `json:"pinnedKey,omitempty"`
-	Note      string            `json:"note,omitempty"`
+	// Fingerprint is the sender's on knocks and accepts, and on key changes that came with
+	// both keys; PinnedFingerprint is the one a key change differs from.
+	Fingerprint       string `json:"fingerprint,omitempty"`
+	PinnedFingerprint string `json:"pinnedFingerprint,omitempty"`
+	Note              string `json:"note,omitempty"`
 }
 
 // AppendLog adds e to inbox.jsonl. The line is written with one append and synced; a line
@@ -327,6 +362,52 @@ func (st Store) ReadLog(n int) ([]Entry, error) {
 		}
 	}
 	return out, sc.Err()
+}
+
+// Held is held/<address>/<envelope id>.json: an inbox item from a contact that came with
+// unpinned keys, kept exactly as received so trust can run it through the pipeline.
+type Held struct {
+	EnvelopeID string             `json:"envelopeId"`
+	Item       protocol.InboxItem `json:"item"`
+}
+
+func (st Store) heldDir(address string) string { return filepath.Join(st.Dir, "held", address) }
+
+// SaveHeld keeps a held item; address and envelopeID come from a verified envelope.
+func (st Store) SaveHeld(address string, h Held) error {
+	if err := os.MkdirAll(st.heldDir(address), 0o700); err != nil {
+		return err
+	}
+	return writeJSON(filepath.Join(st.heldDir(address), h.EnvelopeID+".json"), h, 0o600)
+}
+
+// HeldFrom lists the items held from address, oldest first.
+func (st Store) HeldFrom(address string) ([]Held, error) {
+	files, err := os.ReadDir(st.heldDir(address))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []Held
+	for _, f := range files {
+		if f.IsDir() || !strings.HasSuffix(f.Name(), ".json") || strings.HasPrefix(f.Name(), ".") {
+			continue
+		}
+		var h Held
+		if _, err := readJSON(filepath.Join(st.heldDir(address), f.Name()), &h); err != nil {
+			return nil, err
+		}
+		out = append(out, h)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Item.ReceivedAt.Before(out[j].Item.ReceivedAt) })
+	return out, nil
+}
+
+// DeleteHeld removes a held item once trust handled it.
+func (st Store) DeleteHeld(address, envelopeID string) error {
+	return os.Remove(filepath.Join(st.heldDir(address), envelopeID+".json"))
 }
 
 // Approval is approvals/<id>.json: an escalated message waiting for the person.

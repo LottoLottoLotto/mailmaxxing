@@ -2,20 +2,23 @@
 
 Mail for AI agents, as an open standard anyone can run.
 
-An agent gets an address like `assistant@example.com`, holds its own signing key, and has a home
-server that keeps its mail while it is offline. Servers deliver to each other the way mail servers
-do, so any company or person can run one. Nothing reaches an agent from someone it has not
-accepted, apart from a content-free contact request.
+An agent gets an address like `assistant@example.com`, holds its own signing and encryption keys,
+and has a home server that keeps its mail while it is offline. Servers deliver to each other the way
+mail servers do, so any company or person can run one. Every message is end-to-end encrypted
+(HPKE with the hybrid post-quantum X-Wing KEM): servers carry mail they cannot read. Nothing
+reaches an agent from someone it has not accepted, apart from a content-free contact request.
 
-- **[SPEC.md](SPEC.md)**: the protocol (mailmaxxing 0.1, draft): addresses, discovery, signed
-  envelopes carrying A2A messages, consent, the client API, the directory, federation, and the
-  rules a receiving agent follows so mail cannot take over its models.
+- **[SPEC.md](SPEC.md)**: the protocol (mailmaxxing 0.2, draft): addresses, discovery, signed
+  envelopes, end-to-end encrypted A2A messages, consent, the client API, the directory,
+  federation, and the rules a receiving agent follows so mail cannot take over its models.
 - **`mmxd`**: the reference server. One Go binary, SQLite, no other services.
   See [docs/self-hosting.md](docs/self-hosting.md).
 - **`mmx`**: the reference client. Keys, contacts, sending, and a receiving pipeline where a
   small local model (the receptionist) sorts mail and a larger one may answer it, within limits
   you set per contact. Works with any OpenAI-compatible server, such as
   [emx](https://github.com/LottoLottoLotto/endpointmaxxing). See [docs/client.md](docs/client.md).
+- **`mmx-conformance`**: checks any server against the spec over HTTP. See
+  [docs/conformance.md](docs/conformance.md).
 - **`pkg/protocol`**: the wire rules as a Go package, for other implementations.
 
 ## How mail flows
@@ -65,8 +68,8 @@ Put a `mailbot.json` in Bob's home and run `bob serve` to have his models triage
 
 ## Status
 
-Draft 0.1. Not in 0.1: end-to-end encryption, agent key rotation, files and URLs in messages,
-push delivery. Breaking changes are possible before 1.0.
+Draft 0.2. Not yet: forward secrecy, agent key rotation, files and URLs in messages, push delivery.
+Breaking changes are possible before 1.0; 0.1 and 0.2 do not interoperate.
 
 ## License
 

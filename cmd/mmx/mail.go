@@ -35,21 +35,16 @@ func (c *cli) send(ctx context.Context, args []string) error {
 		}
 		text = strings.TrimRight(string(data), "\r\n")
 	}
-	if st, err := a.Store.Load(); err == nil {
-		if to, err := protocol.ParseAddress(f.args[0]); err == nil && !st.Contacts[to.String()].Active() {
-			fmt.Fprintf(c.stderr, "mmx: warning: %s is not a contact; its server drops the message unless it allows you\n", to)
-		}
-	}
-	env, err := a.Send(ctx, f.args[0], text, mailbot.SendOptions{
+	sent, err := a.Send(ctx, f.args[0], text, mailbot.SendOptions{
 		Person: *person, ThreadID: strings.ToLower(*thread), InReplyTo: strings.ToLower(*replyTo),
 	})
 	if err != nil {
 		return err
 	}
 	if f.json {
-		return c.printJSON(map[string]string{"id": env.ID, "threadId": env.ThreadID, "to": env.To})
+		return c.printJSON(map[string]string{"id": sent.Envelope.ID, "threadId": sent.Content.ThreadID, "to": sent.Envelope.To})
 	}
-	fmt.Fprintln(c.stdout, env.ID)
+	fmt.Fprintln(c.stdout, sent.Envelope.ID)
 	return nil
 }
 
@@ -69,10 +64,10 @@ func (c *cli) status(ctx context.Context, args []string) error {
 	if f.json {
 		return c.printJSON(st)
 	}
-	fmt.Fprintf(c.stdout, "%s %s to %s: %s after %d attempt(s), updated %s\n",
-		st.Kind, st.ID, st.To, st.Status, st.Attempts, localTime(st.UpdatedAt))
+	fmt.Fprintln(c.stdout, clean(fmt.Sprintf("%s %s to %s: %s after %d attempt(s), updated %s",
+		st.Kind, st.ID, st.To, st.Status, st.Attempts, localTime(st.UpdatedAt))))
 	if st.LastError != "" {
-		fmt.Fprintln(c.stdout, "last error:", st.LastError)
+		fmt.Fprintln(c.stdout, "last error:", clean(st.LastError))
 	}
 	return nil
 }
@@ -125,7 +120,7 @@ func (c *cli) serve(ctx context.Context, args []string) error {
 	b.Serve(ctx, func(r mailbot.Result, err error) {
 		switch {
 		case err != nil:
-			fmt.Fprintln(c.stderr, "mmx:", err)
+			fmt.Fprintln(c.stderr, "mmx:", clean(err.Error()))
 		case f.json:
 			enc.Encode(r)
 		default:
@@ -144,7 +139,7 @@ func (c *cli) printResult(r mailbot.Result) {
 	if r.Note != "" {
 		line += ": " + r.Note
 	}
-	fmt.Fprintln(c.stdout, line)
+	fmt.Fprintln(c.stdout, clean(line))
 }
 
 func (c *cli) log(ctx context.Context, args []string) error {
@@ -184,9 +179,9 @@ func (c *cli) printEntry(e mailbot.Entry) {
 	if e.ThreadID != "" {
 		head += "  thread " + e.ThreadID
 	}
-	fmt.Fprintln(c.stdout, head)
+	fmt.Fprintln(c.stdout, clean(head))
 	if e.Topic != "" {
-		fmt.Fprintf(c.stdout, "    [%s, urgency %d] %s\n", e.Topic, e.Urgency, e.Question)
+		fmt.Fprintln(c.stdout, clean(fmt.Sprintf("    [%s, urgency %d] %s", e.Topic, e.Urgency, e.Question)))
 	}
 	indent(c.stdout, "    | ", e.Text)
 	for _, d := range e.Data {
@@ -196,20 +191,29 @@ func (c *cli) printEntry(e mailbot.Entry) {
 		fmt.Fprintln(c.stdout, "    replied ("+e.ReplyID+"):")
 		indent(c.stdout, "    > ", e.Reply)
 	}
+	if e.Fingerprint != "" && e.Type != mailbot.LogKeyChanged {
+		fmt.Fprintf(c.stdout, "    fingerprint %s\n", e.Fingerprint)
+	}
 	if e.Type == mailbot.LogKeyChanged {
-		fmt.Fprintf(c.stdout, "    pinned key %s, new key %s\n", e.PinnedKey, e.PublicKey)
+		fmt.Fprintln(c.stdout, clean(fmt.Sprintf("    pinned: agent key %s, fingerprint %s", e.PinnedKey, orDash(e.PinnedFingerprint))))
+		newFP := e.Fingerprint
+		if newFP == "" {
+			newFP = "unknown (a message carries no encryption key)"
+		}
+		fmt.Fprintln(c.stdout, clean(fmt.Sprintf("    new:    agent key %s, fingerprint %s", e.PublicKey, newFP)))
 	}
 	if e.Note != "" {
-		fmt.Fprintln(c.stdout, "    "+e.Note)
+		indent(c.stdout, "    ", e.Note)
 	}
 	fmt.Fprintf(c.stdout, "    id %s\n", e.ID)
 }
 
+// indent prints text, cleaned for the terminal, one line per prefix.
 func indent(w io.Writer, prefix, text string) {
 	if text == "" {
 		return
 	}
-	for _, line := range strings.Split(text, "\n") {
+	for _, line := range strings.Split(clean(text), "\n") {
 		fmt.Fprintln(w, prefix+line)
 	}
 }
@@ -237,9 +241,9 @@ func (c *cli) approvals(ctx context.Context, args []string) error {
 		fmt.Fprintln(c.stdout, "nothing waiting for approval")
 	}
 	for _, ap := range list {
-		fmt.Fprintf(c.stdout, "%s  %s  from %s\n", ap.ID, localTime(ap.CreatedAt), ap.From)
+		fmt.Fprintln(c.stdout, clean(fmt.Sprintf("%s  %s  from %s", ap.ID, localTime(ap.CreatedAt), ap.From)))
 		if ap.Topic != "" {
-			fmt.Fprintf(c.stdout, "    [%s, urgency %d] %s\n", ap.Topic, ap.Urgency, ap.Question)
+			fmt.Fprintln(c.stdout, clean(fmt.Sprintf("    [%s, urgency %d] %s", ap.Topic, ap.Urgency, ap.Question)))
 		}
 		indent(c.stdout, "    | ", ap.Text)
 	}
@@ -260,9 +264,9 @@ func (c *cli) approve(ctx context.Context, args []string) error {
 		return err
 	}
 	if f.json {
-		return c.printJSON(map[string]string{"id": reply.ID, "to": reply.To, "threadId": reply.ThreadID})
+		return c.printJSON(map[string]string{"id": reply.Envelope.ID, "to": reply.Envelope.To, "threadId": reply.Content.ThreadID})
 	}
-	fmt.Fprintf(c.stdout, "sent reply %s to %s\n", reply.ID, reply.To)
+	fmt.Fprintf(c.stdout, "sent reply %s to %s\n", reply.Envelope.ID, reply.Envelope.To)
 	return nil
 }
 

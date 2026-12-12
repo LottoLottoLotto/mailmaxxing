@@ -15,8 +15,17 @@ import (
 
 // ContactState returns the agent's state for address, or "" if it has none.
 func (t *Tx) ContactState(agent, address string) (string, error) {
+	return contactState(t.ctx, t.tx, agent, address)
+}
+
+// ContactState returns the agent's state for address, or "" if it has none.
+func (s *Store) ContactState(ctx context.Context, agent, address string) (string, error) {
+	return contactState(ctx, s.db, agent, address)
+}
+
+func contactState(ctx context.Context, q querier, agent, address string) (string, error) {
 	var state string
-	err := t.tx.QueryRowContext(t.ctx, `SELECT state FROM contacts WHERE agent = ? AND address = ?`, agent, address).Scan(&state)
+	err := q.QueryRowContext(ctx, `SELECT state FROM contacts WHERE agent = ? AND address = ?`, agent, address).Scan(&state)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}

@@ -3,10 +3,12 @@ package client_test
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,7 +28,7 @@ func TestDiscoveryURL(t *testing.T) {
 }
 
 func TestDiscoverChecksDocument(t *testing.T) {
-	doc := `{"protocol":"mailmaxxing/0.1","api":"http://elsewhere.test/mailmaxxing/","serverKeys":[]}`
+	doc := `{"protocol":"mailmaxxing/0.2","api":"http://elsewhere.test/mailmaxxing/","serverKeys":[]}`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != protocol.WellKnownPath {
 			http.NotFound(w, r)
@@ -44,7 +46,8 @@ func TestDiscoverChecksDocument(t *testing.T) {
 	}
 	for name, bad := range map[string]string{
 		"other protocol": `{"protocol":"mailmaxxing/1.0","api":"http://x.test","serverKeys":[]}`,
-		"relative api":   `{"protocol":"mailmaxxing/0.1","api":"/mailmaxxing","serverKeys":[]}`,
+		"protocol 0.1":   `{"protocol":"mailmaxxing/0.1","api":"http://x.test","serverKeys":[]}`,
+		"relative api":   `{"protocol":"mailmaxxing/0.2","api":"/mailmaxxing","serverKeys":[]}`,
 	} {
 		doc = bad
 		if _, err := client.Discover(ctx, srv.Client(), domain, client.ParseInsecure(domain)); err == nil {
@@ -58,12 +61,88 @@ func TestDiscoverChecksDocument(t *testing.T) {
 
 func TestDiscoverRefusesPlainHTTPAPIForSecureDomain(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"protocol":"mailmaxxing/0.1","api":"http://mail.test","serverKeys":[]}`))
+		w.Write([]byte(`{"protocol":"mailmaxxing/0.2","api":"http://mail.test","serverKeys":[]}`))
 	}))
 	defer srv.Close()
 	domain := strings.TrimPrefix(srv.URL, "https://")
 	if _, err := client.Discover(context.Background(), srv.Client(), domain, nil); err == nil {
 		t.Fatal("https domain with an http api accepted")
+	}
+}
+
+func TestDiscoverFollowsNoRedirects(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == protocol.WellKnownPath {
+			http.Redirect(w, r, "/elsewhere", http.StatusFound)
+			return
+		}
+		w.Write([]byte(`{"protocol":"mailmaxxing/0.2","api":"http://mail.test","serverKeys":[]}`))
+	}))
+	defer srv.Close()
+	domain := strings.TrimPrefix(srv.URL, "http://")
+	in := client.ParseInsecure(domain)
+	if _, err := client.Discover(context.Background(), client.DefaultHTTPClient(in), domain, in); err == nil || !strings.Contains(err.Error(), "redirect") {
+		t.Fatalf("discovery followed a redirect: %v", err)
+	}
+}
+
+func TestRedirectPolicy(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	var reached []string // requests that got to target, with their Authorization
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		reached = append(reached, r.Method+" "+r.URL.Path+" "+r.Header.Get("Authorization"))
+		mu.Unlock()
+		w.Write([]byte(`{"agents":[],"acked":0}`))
+	}))
+	defer target.Close()
+	// redirector sends /same/… to its own /final and /other/… to target, keeping the method.
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/same/"):
+			http.Redirect(w, r, "/final", http.StatusTemporaryRedirect)
+		case strings.HasPrefix(r.URL.Path, "/other/"):
+			http.Redirect(w, r, target.URL+"/final", http.StatusTemporaryRedirect)
+		default:
+			w.Write([]byte(`{"agents":[],"acked":0}`))
+		}
+	}))
+	defer redirector.Close()
+	hc := client.DefaultHTTPClient(nil)
+
+	if _, err := client.New(redirector.URL+"/same", "tok", hc).Agents(ctx); err != nil {
+		t.Fatalf("GET redirected on the same host: %v", err)
+	}
+	if _, err := client.New(redirector.URL+"/other", "tok", hc).Agents(ctx); err == nil || !strings.Contains(err.Error(), "credentials") {
+		t.Fatalf("token sent to another host after a redirect: %v", err)
+	}
+	if _, err := client.New(redirector.URL+"/same", "tok", hc).Ack(ctx, "a", []string{"x"}); err == nil || !strings.Contains(err.Error(), "POST") {
+		t.Fatalf("POST followed a redirect: %v", err)
+	}
+	if _, err := client.Directory(ctx, hc, redirector.URL+"/other", "bob"); err != nil {
+		t.Fatalf("GET without credentials redirected to another host: %v", err)
+	}
+	mu.Lock()
+	if len(reached) != 1 || reached[0] != "GET /final " {
+		t.Fatalf("target saw %q; want only the uncredentialed GET", reached)
+	}
+	mu.Unlock()
+
+	// https → http is refused unless the http host is an insecure development domain.
+	secure := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/final", http.StatusFound)
+	}))
+	defer secure.Close()
+	strict := client.DefaultHTTPClient(nil)
+	strict.Transport = secure.Client().Transport
+	if _, err := client.Directory(ctx, strict, secure.URL, "bob"); err == nil || !strings.Contains(err.Error(), "https") {
+		t.Fatalf("redirect from https to http followed: %v", err)
+	}
+	dev := client.DefaultHTTPClient(client.ParseInsecure(strings.TrimPrefix(target.URL, "http://")))
+	dev.Transport = secure.Client().Transport
+	if _, err := client.Directory(ctx, dev, secure.URL, "bob"); err != nil {
+		t.Fatalf("redirect to an insecure development domain: %v", err)
 	}
 }
 
@@ -121,9 +200,19 @@ func TestClientAPI(t *testing.T) {
 	}
 
 	now := time.Now().UTC()
+	// A 0.1-style knock without encKey is refused.
+	bare, _ := json.Marshal(map[string]any{
+		"v": 1, "id": protocol.NewUUID(), "kind": protocol.KindKnock, "from": agent.Address, "to": bob.String(),
+		"createdAt": now, "expiresAt": now.Add(time.Hour),
+	})
+	_, err = c.Send(ctx, "alice", protocol.Wire{Envelope: string(bare), Signature: protocol.EncodeSignature(ed25519.Sign(priv, bare))})
+	if !client.IsStatus(err, http.StatusBadRequest) {
+		t.Fatalf("knock without encKey: %v", err)
+	}
+	encKey, _ := protocol.NewEncryptionKey()
 	w, _ := protocol.Seal(protocol.Envelope{
 		ID: protocol.NewUUID(), Kind: protocol.KindKnock, From: agent.Address, To: bob.String(),
-		CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+		CreatedAt: now, ExpiresAt: now.Add(time.Hour), EncKey: protocol.EncodeEncryptionPublicKey(encKey.PublicKey()),
 	}, priv)
 	q, err := c.Send(ctx, "alice", w)
 	if err != nil || q.Status != protocol.StatusQueued {

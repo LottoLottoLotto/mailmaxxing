@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,17 +39,43 @@ type Config struct {
 	TrustForwardedFor bool
 	Logger            *slog.Logger
 	Limits            Limits
+	// ReservedNames are agent names no account may register, besides DefaultReservedNames.
+	ReservedNames []string
 }
 
 // Limits are the server's rate limits. Zero fields take the DefaultLimits value.
 type Limits struct {
-	KnocksPerSenderPerHour  int // incoming knocks from one address
-	KnocksPerDomainPerHour  int // incoming knocks from one other domain
-	DirectoryPerIPPerMinute int // directory lookups from one IP
+	KnocksPerSenderPerHour       int // incoming knocks from one address
+	KnocksPerDomainPerHour       int // incoming knocks from one other registrable domain
+	KnocksPerRecipientPerHour    int // incoming knocks to one agent from addresses it has no contact state for
+	FederationPerDomainPerMinute int // federation deliveries of any kind from one registrable domain
+	DirectoryPerIPPerMinute      int // directory lookups from one IP
+	// An account may create max(MinAgentCreations, AgentCreationsPerMaxAgent × its max agents)
+	// agents per AgentCreationWindow, deleted ones included.
+	AgentCreationsPerMaxAgent int
+	MinAgentCreations         int
 }
 
 // DefaultLimits are the limits used for unset Limits fields.
-var DefaultLimits = Limits{KnocksPerSenderPerHour: 20, KnocksPerDomainPerHour: 200, DirectoryPerIPPerMinute: 300}
+var DefaultLimits = Limits{
+	KnocksPerSenderPerHour:       20,
+	KnocksPerDomainPerHour:       200,
+	KnocksPerRecipientPerHour:    30,
+	FederationPerDomainPerMinute: 600,
+	DirectoryPerIPPerMinute:      300,
+	AgentCreationsPerMaxAgent:    3,
+	MinAgentCreations:            3,
+}
+
+// AgentCreationWindow is the period the agent creation budget counts.
+const AgentCreationWindow = 30 * 24 * time.Hour
+
+// DefaultReservedNames are agent names that imply authority on a shared domain (SPEC §11).
+var DefaultReservedNames = []string{
+	"support", "security", "admin", "administrator", "root", "postmaster", "abuse", "billing", "help",
+	"info", "noreply", "no-reply", "staff", "team", "official", "system", "mod", "moderator", "owner",
+	"operator", "webmaster", "hostmaster", "localmaxxing", "lmx", "mailmaxxing",
+}
 
 const (
 	housekeepingInterval = 10 * time.Minute
@@ -74,9 +101,13 @@ type Server struct {
 	stopOnce sync.Once
 	handler  http.Handler
 
-	knocksBySender *limiter
-	knocksByDomain *limiter
-	directoryByIP  *limiter
+	knocksBySender     *limiter
+	knocksByDomain     *limiter
+	knocksByRecipient  *limiter
+	federationByDomain *limiter
+	directoryByIP      *limiter
+	limits             Limits
+	reserved           map[string]bool
 }
 
 // New checks cfg and returns a server.
@@ -93,14 +124,29 @@ func New(cfg Config) (*Server, error) {
 		return nil, errors.New("server needs a store and a signing key")
 	}
 	limits := cfg.Limits
-	if limits.KnocksPerSenderPerHour == 0 {
-		limits.KnocksPerSenderPerHour = DefaultLimits.KnocksPerSenderPerHour
+	for _, f := range []struct {
+		v   *int
+		def int
+	}{
+		{&limits.KnocksPerSenderPerHour, DefaultLimits.KnocksPerSenderPerHour},
+		{&limits.KnocksPerDomainPerHour, DefaultLimits.KnocksPerDomainPerHour},
+		{&limits.KnocksPerRecipientPerHour, DefaultLimits.KnocksPerRecipientPerHour},
+		{&limits.FederationPerDomainPerMinute, DefaultLimits.FederationPerDomainPerMinute},
+		{&limits.DirectoryPerIPPerMinute, DefaultLimits.DirectoryPerIPPerMinute},
+		{&limits.AgentCreationsPerMaxAgent, DefaultLimits.AgentCreationsPerMaxAgent},
+		{&limits.MinAgentCreations, DefaultLimits.MinAgentCreations},
+	} {
+		if *f.v == 0 {
+			*f.v = f.def
+		}
 	}
-	if limits.KnocksPerDomainPerHour == 0 {
-		limits.KnocksPerDomainPerHour = DefaultLimits.KnocksPerDomainPerHour
-	}
-	if limits.DirectoryPerIPPerMinute == 0 {
-		limits.DirectoryPerIPPerMinute = DefaultLimits.DirectoryPerIPPerMinute
+	reserved := map[string]bool{}
+	for _, n := range append(slices.Clone(DefaultReservedNames), cfg.ReservedNames...) {
+		n = strings.ToLower(strings.TrimSpace(n))
+		if !protocol.ValidName(n) {
+			return nil, fmt.Errorf("invalid reserved name %q: want an agent name", n)
+		}
+		reserved[n] = true
 	}
 	logger := cfg.Logger
 	if logger == nil {
@@ -111,21 +157,25 @@ func New(cfg Config) (*Server, error) {
 		insecure[strings.ToLower(d)] = true
 	}
 	s := &Server{
-		domain:         cfg.Domain,
-		apiURL:         strings.TrimSuffix(cfg.APIURL, "/"),
-		apiPath:        strings.TrimSuffix(api.Path, "/"),
-		fedPath:        strings.TrimSuffix(api.EscapedPath(), "/") + "/v0/federation/inbox",
-		store:          cfg.Store,
-		key:            cfg.Key,
-		log:            logger,
-		trustXFF:       cfg.TrustForwardedFor,
-		client:         newHTTPClient(insecure),
-		inbox:          newNotifier(),
-		kick:           make(chan struct{}, 1),
-		stopping:       make(chan struct{}),
-		knocksBySender: newLimiter(limits.KnocksPerSenderPerHour, time.Hour),
-		knocksByDomain: newLimiter(limits.KnocksPerDomainPerHour, time.Hour),
-		directoryByIP:  newLimiter(limits.DirectoryPerIPPerMinute, time.Minute),
+		domain:             cfg.Domain,
+		apiURL:             strings.TrimSuffix(cfg.APIURL, "/"),
+		apiPath:            strings.TrimSuffix(api.Path, "/"),
+		fedPath:            strings.TrimSuffix(api.EscapedPath(), "/") + "/v0/federation/inbox",
+		store:              cfg.Store,
+		key:                cfg.Key,
+		log:                logger,
+		trustXFF:           cfg.TrustForwardedFor,
+		client:             newHTTPClient(insecure),
+		inbox:              newNotifier(),
+		kick:               make(chan struct{}, 1),
+		stopping:           make(chan struct{}),
+		knocksBySender:     newLimiter(limits.KnocksPerSenderPerHour, time.Hour),
+		knocksByDomain:     newLimiter(limits.KnocksPerDomainPerHour, time.Hour),
+		knocksByRecipient:  newLimiter(limits.KnocksPerRecipientPerHour, time.Hour),
+		federationByDomain: newLimiter(limits.FederationPerDomainPerMinute, time.Minute),
+		directoryByIP:      newLimiter(limits.DirectoryPerIPPerMinute, time.Minute),
+		limits:             limits,
+		reserved:           reserved,
 	}
 	s.resolver = &resolver{
 		client:   s.client,
@@ -172,6 +222,8 @@ func (s *Server) housekeepingLoop(ctx context.Context) {
 		}
 		s.knocksBySender.prune(now)
 		s.knocksByDomain.prune(now)
+		s.knocksByRecipient.prune(now)
+		s.federationByDomain.prune(now)
 		s.directoryByIP.prune(now)
 		s.resolver.prune(now)
 		select {

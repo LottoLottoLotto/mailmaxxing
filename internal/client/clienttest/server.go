@@ -1,11 +1,15 @@
 // Package clienttest is an in-memory stand-in for a mailmaxxing home server, for testing
-// clients. It implements discovery, the client API and the directory for one domain, and
-// delivers mail between its own agents without consent rules.
+// clients. It implements discovery, the client API and the directory for one domain, checks
+// sent envelopes by the 0.2 rules (signature, freshness, encKey on knocks and accepts,
+// encrypted content on messages), and delivers mail between its own agents without consent
+// rules. It records every request body, so tests can show what a server gets to see.
 package clienttest
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -32,6 +36,7 @@ type Server struct {
 	sent     []protocol.Wire
 	acked    []string
 	contacts map[string]map[string]string
+	bodies   []string
 }
 
 // New starts a fake server that accepts token.
@@ -54,9 +59,32 @@ func New(token string) *Server {
 	mux.HandleFunc("GET /v0/agents/{name}/contacts", s.auth(s.listContacts))
 	mux.HandleFunc("PUT /v0/agents/{name}/contacts/{address}", s.auth(s.setContact))
 	mux.HandleFunc("DELETE /v0/agents/{name}/contacts/{address}", s.auth(s.deleteContact))
-	s.Server = httptest.NewServer(mux)
+	s.Server = httptest.NewServer(s.record(mux))
 	s.Domain = strings.TrimPrefix(s.URL, "http://")
 	return s
+}
+
+// record keeps each request body before the handler reads it.
+func (s *Server) record(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid", err.Error())
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		s.mu.Lock()
+		s.bodies = append(s.bodies, string(body))
+		s.mu.Unlock()
+		h.ServeHTTP(w, r)
+	})
+}
+
+// Bodies returns every request body the server received, oldest first.
+func (s *Server) Bodies() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.bodies...)
 }
 
 // Address returns name@domain on this server.

@@ -15,7 +15,7 @@ const (
 	WellKnownPath = "/.well-known/mailmaxxing"
 	// SignatureHeader carries the sending server's signature (SPEC §9).
 	SignatureHeader = "Mailmaxxing-Signature"
-	federationLabel = "mailmaxxing-federation/0.1"
+	federationLabel = "mailmaxxing-federation/0.2"
 )
 
 // Discovery is the document served at WellKnownPath.

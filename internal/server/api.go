@@ -46,6 +46,10 @@ func (s *Server) withAccount(h accountHandler) http.HandlerFunc {
 			s.fail(w, r, err)
 			return
 		}
+		if acct.Suspended {
+			writeError(w, errorf(http.StatusForbidden, "account_suspended", "This account is suspended; contact the server's operator"))
+			return
+		}
 		h(w, r, acct)
 	}
 }
@@ -90,7 +94,12 @@ func (s *Server) createAgent(w http.ResponseWriter, r *http.Request, acct store.
 		writeError(w, errorf(http.StatusBadRequest, "invalid_request", "publicKey: %v", err))
 		return
 	}
-	agent := store.Agent{Name: name, Account: acct.Name, PublicKey: req.PublicKey, CreatedAt: currentTime()}
+	if s.reserved[name] {
+		writeError(w, errorf(http.StatusForbidden, "name_reserved", "The name %s is reserved on this server", name))
+		return
+	}
+	now := currentTime()
+	agent := store.Agent{Name: name, Account: acct.Name, PublicKey: req.PublicKey, CreatedAt: now}
 	err := s.store.Update(r.Context(), func(tx *store.Tx) error {
 		n, err := tx.CountAgents(acct.Name)
 		if err != nil {
@@ -98,6 +107,16 @@ func (s *Server) createAgent(w http.ResponseWriter, r *http.Request, acct store.
 		}
 		if n >= acct.MaxAgents {
 			return errorf(http.StatusForbidden, "agent_limit", "This account may have at most %d agents", acct.MaxAgents)
+		}
+		// Deleting and recreating agents would otherwise give an account unlimited fresh names.
+		budget := max(s.limits.MinAgentCreations, s.limits.AgentCreationsPerMaxAgent*acct.MaxAgents)
+		created, oldest, err := tx.AgentCreationsSince(acct.Name, now.Add(-AgentCreationWindow))
+		if err != nil {
+			return err
+		}
+		if created >= budget {
+			return rateLimited(oldest.Add(AgentCreationWindow).Sub(now), "agent_creation_limit",
+				"This account may create %d agents per 30 days", budget)
 		}
 		if err := tx.CreateAgent(agent); errors.Is(err, store.ErrExists) {
 			return errorf(http.StatusConflict, "name_taken", "The name %s is taken", name)
@@ -171,6 +190,23 @@ func (s *Server) postOutbox(w http.ResponseWriter, r *http.Request, acct store.A
 	if err := env.CheckFresh(now); err != nil {
 		writeError(w, errorf(http.StatusBadRequest, "invalid_envelope", "%v", err))
 		return
+	}
+	if err := env.CheckWindow(now); err != nil {
+		writeError(w, errorf(http.StatusBadRequest, "invalid_envelope", "%v", err))
+		return
+	}
+	if to := env.ToAddress().Domain; to != s.domain {
+		if err := s.resolver.checkPeerDomain(to); err != nil {
+			writeError(w, errorf(http.StatusBadRequest, "invalid_recipient", "%v", err))
+			return
+		}
+		if blocked, err := s.store.DomainBlocked(r.Context(), to); err != nil {
+			s.fail(w, r, err)
+			return
+		} else if blocked {
+			writeError(w, errorf(http.StatusForbidden, "domain_blocked", "This server does not exchange mail with %s", to))
+			return
+		}
 	}
 	fedBody, err := federationBody(wire)
 	if err != nil {

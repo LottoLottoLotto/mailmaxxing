@@ -144,9 +144,18 @@ func (a *Agent) open(item protocol.InboxItem, now time.Time) (protocol.Envelope,
 	return env, nil
 }
 
+// delivery is a verified inbox item. A message also has its decrypted content, or the
+// reason it has none.
+type delivery struct {
+	key     string // the agent key the envelope verified with
+	env     protocol.Envelope
+	content protocol.Content
+	invalid error
+}
+
 // job is a message whose route the models decide, within max.
 type job struct {
-	env     protocol.Envelope
+	d       delivery
 	contact Contact
 	max     string
 	entry   Entry
@@ -155,6 +164,11 @@ type job struct {
 // Handle runs one inbox item through the pipeline. It returns an error only when the
 // outcome could not be saved (or ctx ended); the item must then not be acknowledged.
 func (b *Bot) Handle(ctx context.Context, item protocol.InboxItem) (Result, error) {
+	return b.handle(ctx, item, false)
+}
+
+// handle is Handle; replay runs a held item again after trust, although it was seen.
+func (b *Bot) handle(ctx context.Context, item protocol.InboxItem, replay bool) (Result, error) {
 	a := b.Agent
 	now := a.now()
 	res := Result{Item: item.ID, From: item.From.Address}
@@ -164,17 +178,26 @@ func (b *Bot) Handle(ctx context.Context, item protocol.InboxItem) (Result, erro
 		return res, a.Store.AppendLog(Entry{Time: now, Type: LogInvalid, From: item.From.Address, Note: err.Error()})
 	}
 	res.ID, res.Kind = env.ID, env.Kind
+	d := delivery{key: item.From.PublicKey, env: env}
+	if env.Kind == protocol.KindMessage {
+		d.content, d.invalid = env.Decrypt(a.EncKey)
+	}
 
 	var pending *job
 	err = a.Store.Update(now, func(s *State) error {
-		if s.Seen.Has(env.From, env.ID) {
+		if !replay && s.Seen.Has(env.From, env.ID) {
 			res.Action = ActionDuplicate
 			return nil
 		}
-		entry, j := b.decide(s, item, env, now)
+		entry, j := b.decide(s, d, now)
 		if j != nil {
 			pending = j
 			return nil
+		}
+		if entry.Type == LogKeyChanged {
+			if err := a.Store.SaveHeld(env.From, Held{EnvelopeID: env.ID, Item: item}); err != nil {
+				return err
+			}
 		}
 		if err := a.Store.AppendLog(entry); err != nil {
 			return err
@@ -197,7 +220,7 @@ func (b *Bot) Handle(ctx context.Context, item protocol.InboxItem) (Result, erro
 		}
 		s.Seen.Add(env.From, env.ID, env.ExpiresAt)
 		if reply != nil {
-			s.Seen.AddAutoReply(reply.ID, reply.ExpiresAt)
+			s.Seen.AddAutoReply(reply.Envelope.ID, reply.Envelope.ExpiresAt)
 		}
 		return nil
 	})
@@ -205,22 +228,43 @@ func (b *Bot) Handle(ctx context.Context, item protocol.InboxItem) (Result, erro
 	return res, err
 }
 
+// keyChanged reports whether d came with keys other than the ones pinned for the contact.
+// Only knocks and accepts carry an encryption key.
+func keyChanged(c Contact, d delivery) bool {
+	if c.PublicKey == "" {
+		return false
+	}
+	return c.PublicKey != d.key || (c.EncKey != "" && d.env.EncKey != "" && c.EncKey != d.env.EncKey)
+}
+
 // decide handles everything that needs no model, under the state lock. It returns either
 // the finished log entry, or a job for the models.
-func (b *Bot) decide(s *State, item protocol.InboxItem, env protocol.Envelope, now time.Time) (Entry, *job) {
+func (b *Bot) decide(s *State, d delivery, now time.Time) (Entry, *job) {
+	env, msg := d.env, d.content
 	e := Entry{Time: now, From: env.From, ID: env.ID}
 	contact, isContact := s.Contacts[env.From]
-	if env.Kind == protocol.KindMessage {
-		e.ThreadID, e.InReplyTo, e.Audience = env.ThreadID, env.InReplyTo, env.Audience
-		e.Text, e.Data = env.Text(), dataParts(env)
-	}
 
-	if isContact && contact.PublicKey != "" && contact.PublicKey != item.From.PublicKey {
-		contact.PendingKey = item.From.PublicKey
+	if isContact && keyChanged(contact, d) {
+		// A held message brings no encryption key: keep one a held knock or accept brought
+		// with the same agent key.
+		if env.EncKey != "" || contact.PendingKey != d.key {
+			contact.PendingEncKey = env.EncKey
+		}
+		contact.PendingKey = d.key
 		s.Contacts[env.From] = contact
-		e.Type, e.PublicKey, e.PinnedKey = LogKeyChanged, item.From.PublicKey, contact.PublicKey
-		e.Note = fmt.Sprintf("held: %s came with a different key than the one pinned; if the change is expected, run: mmx trust %s", env.Kind, env.From)
+		e.Type, e.PublicKey, e.PinnedKey = LogKeyChanged, d.key, contact.PublicKey
+		e.Fingerprint, e.PinnedFingerprint = fingerprint(env.From, d.key, env.EncKey), contact.Fingerprint(env.From)
+		if env.Kind == protocol.KindMessage {
+			// Whoever holds the unpinned key wrote this; the person sees it only after trust.
+			e.Note = "held: signed by an unpinned key; content not shown until you run mmx trust " + env.From
+		} else {
+			e.Note = fmt.Sprintf("held: %s came with other keys than the ones pinned; check the change with the sender and, if it is expected, run: mmx trust %s", env.Kind, env.From)
+		}
 		return e, nil
+	}
+	if env.Kind == protocol.KindMessage && d.invalid == nil {
+		e.ThreadID, e.InReplyTo, e.Audience = msg.ThreadID, msg.InReplyTo, msg.Audience
+		e.Text, e.Data = msg.Text(), dataParts(msg)
 	}
 
 	switch env.Kind {
@@ -229,8 +273,9 @@ func (b *Bot) decide(s *State, item protocol.InboxItem, env protocol.Envelope, n
 			e.Type, e.Note = LogUnexpected, "knock from a blocked address; dropped"
 			return e, nil
 		}
-		s.Requests[env.From] = Request{ID: env.ID, PublicKey: item.From.PublicKey, ReceivedAt: now}
-		e.Type, e.PublicKey = LogKnock, item.From.PublicKey
+		req := Request{ID: env.ID, PublicKey: d.key, EncKey: env.EncKey, ReceivedAt: now}
+		s.Requests[env.From] = req
+		e.Type, e.PublicKey, e.Fingerprint = LogKnock, d.key, req.Fingerprint(env.From)
 		e.Note = "accept with: mmx accept " + env.From
 		return e, nil
 
@@ -244,44 +289,49 @@ func (b *Bot) decide(s *State, item protocol.InboxItem, env protocol.Envelope, n
 		if isContact && contact.Active() {
 			route = contact.Route
 		}
-		s.Contacts[env.From] = Contact{PublicKey: item.From.PublicKey, Route: route, RawToModel: contact.RawToModel, PinnedAt: now}
-		e.Type, e.PublicKey, e.Note = LogAccepted, item.From.PublicKey, "contact added with route "+route
+		c := Contact{PublicKey: d.key, EncKey: env.EncKey, Route: route, RawToModel: contact.RawToModel, PinnedAt: now}
+		s.Contacts[env.From] = c
+		e.Type, e.PublicKey, e.Fingerprint = LogAccepted, d.key, c.Fingerprint(env.From)
+		e.Note = "contact added with route " + route
 		return e, nil
 	}
 
 	switch {
+	case d.invalid != nil:
+		e.Type, e.Note = LogInvalid, "content: "+d.invalid.Error()
 	case !isContact || !contact.Active():
 		e.Type, e.Note = LogUnexpected, "message from an address that is not a contact; dropped"
-	case env.Audience == protocol.AudiencePerson:
+	case msg.Audience == protocol.AudiencePerson:
 		e.Type, e.Note = LogNotify, "audience person"
 	case contact.Route == RouteNotify:
 		e.Type = LogNotify
-	case env.InReplyTo != "" && s.Seen.IsAutoReply(env.InReplyTo):
+	case msg.InReplyTo != "" && s.Seen.IsAutoReply(msg.InReplyTo):
 		e.Type, e.Note = LogNotify, "reply to an automatic answer; not handled automatically again"
 	case e.Text == "":
 		e.Type, e.Note = LogNotify, "no text parts for the models"
 	default:
-		return e, &job{env: env, contact: contact, max: contact.Route, entry: e}
+		return e, &job{d: d, contact: contact, max: contact.Route, entry: e}
 	}
 	return e, nil
 }
 
 // route lets the receptionist lower the contact's route and carries the result out. Model
 // and delivery failures end at notify; only a cancelled ctx is an error.
-func (b *Bot) route(ctx context.Context, j *job) (Entry, *protocol.Envelope, error) {
+func (b *Bot) route(ctx context.Context, j *job) (Entry, *Sent, error) {
 	e := j.entry
-	notify := func(note string) (Entry, *protocol.Envelope, error) {
+	notify := func(note string) (Entry, *Sent, error) {
 		if ctx.Err() != nil {
 			return e, nil, ctx.Err()
 		}
 		e.Type, e.Note = LogNotify, note
 		return e, nil, nil
 	}
+	env, msg := j.d.env, j.d.content
 
 	route := j.max
 	var triage *Triage
 	if r := b.Config.Receptionist; r != nil {
-		t, err := classify(ctx, b.models(), r, j.env.From, j.env.Text())
+		t, err := classify(ctx, b.models(), r, env.From, msg.Text())
 		if err != nil {
 			return notify("receptionist failed: " + err.Error())
 		}
@@ -296,15 +346,15 @@ func (b *Bot) route(ctx context.Context, j *job) (Entry, *protocol.Envelope, err
 		if err != nil {
 			return notify("not answered: " + err.Error())
 		}
-		e.Type, e.Reply, e.ReplyID = LogAnswered, reply.Text(), reply.ID
+		e.Type, e.Reply, e.ReplyID = LogAnswered, reply.Content.Text(), reply.Envelope.ID
 		return e, &reply, nil
 	case RouteEscalate:
 		if b.Config.Escalate == nil {
 			return notify("escalate route, but mailbot.json has no escalate.command")
 		}
 		ap := Approval{
-			ID: protocol.NewUUID(), CreatedAt: b.Agent.now(), From: j.env.From, ThreadID: j.env.ThreadID,
-			MessageID: j.env.ID, Text: j.env.Text(),
+			ID: protocol.NewUUID(), CreatedAt: b.Agent.now(), From: env.From, ThreadID: msg.ThreadID,
+			MessageID: env.ID, Text: msg.Text(),
 		}
 		if triage != nil {
 			ap.Topic, ap.Urgency, ap.Question = triage.Topic, triage.Urgency, triage.Question
@@ -324,41 +374,42 @@ func (b *Bot) route(ctx context.Context, j *job) (Entry, *protocol.Envelope, err
 	}
 }
 
-// answer asks the answer model and sends its reply in the same thread.
-func (b *Bot) answer(ctx context.Context, j *job, t *Triage) (protocol.Envelope, error) {
+// answer asks the answer model and sends its reply, encrypted, in the same thread.
+func (b *Bot) answer(ctx context.Context, j *job, t *Triage) (Sent, error) {
 	cfg := b.Config.Answer
 	if cfg == nil {
-		return protocol.Envelope{}, errors.New("mailbot.json has no answer model")
+		return Sent{}, errors.New("mailbot.json has no answer model")
 	}
 	if t == nil && !j.contact.RawToModel {
-		return protocol.Envelope{}, errors.New("no receptionist summary, and the contact's text may not go to the model (route --raw)")
+		return Sent{}, errors.New("no receptionist summary, and the contact's text may not go to the model (route --raw)")
 	}
-	msgs, err := answerPrompt(cfg, j.env.From, t, j.env.Text(), j.contact.RawToModel)
+	env, msg := j.d.env, j.d.content
+	msgs, err := answerPrompt(cfg, env.From, t, msg.Text(), j.contact.RawToModel)
 	if err != nil {
-		return protocol.Envelope{}, err
+		return Sent{}, err
 	}
 	text, err := chat(ctx, b.models(), &cfg.ModelConfig, msgs, map[string]any{"max_tokens": cfg.MaxTokens})
 	if err != nil {
-		return protocol.Envelope{}, fmt.Errorf("answer model: %w", err)
+		return Sent{}, fmt.Errorf("answer model: %w", err)
 	}
 	if text == "" {
-		return protocol.Envelope{}, errors.New("answer model returned nothing")
+		return Sent{}, errors.New("answer model returned nothing")
 	}
-	reply, err := b.Agent.Send(ctx, j.env.From, text, SendOptions{
-		ThreadID: j.env.ThreadID, InReplyTo: j.env.ID, Role: protocol.RoleAgent,
+	reply, err := b.Agent.Send(ctx, env.From, text, SendOptions{
+		ThreadID: msg.ThreadID, InReplyTo: env.ID, Role: protocol.RoleAgent,
 	})
 	if err != nil {
-		return protocol.Envelope{}, fmt.Errorf("sending the answer: %w", err)
+		return Sent{}, fmt.Errorf("sending the answer: %w", err)
 	}
 	return reply, nil
 }
 
-func dataParts(env protocol.Envelope) []json.RawMessage {
-	var out []json.RawMessage
-	if env.Message == nil {
+func dataParts(c protocol.Content) []json.RawMessage {
+	if c.Message == nil {
 		return nil
 	}
-	for _, p := range env.Message.Parts {
+	var out []json.RawMessage
+	for _, p := range c.Message.Parts {
 		if p.Data != nil {
 			out = append(out, p.Data)
 		}
@@ -376,21 +427,22 @@ type escalateInput struct {
 	Text      string `json:"text"`
 }
 
-// Approve runs escalate.command for an approval and sends its output as the reply.
-func (b *Bot) Approve(ctx context.Context, id string) (protocol.Envelope, error) {
+// Approve runs escalate.command for an approval and sends its output, encrypted, as the
+// reply.
+func (b *Bot) Approve(ctx context.Context, id string) (Sent, error) {
 	a := b.Agent
 	ap, err := a.Store.FindApproval(id)
 	if err != nil {
-		return protocol.Envelope{}, err
+		return Sent{}, err
 	}
 	if b.Config.Escalate == nil {
-		return protocol.Envelope{}, errors.New("mailbot.json has no escalate.command")
+		return Sent{}, errors.New("mailbot.json has no escalate.command")
 	}
 	input, err := json.Marshal(escalateInput{
 		From: ap.From, ThreadID: ap.ThreadID, MessageID: ap.MessageID, Topic: ap.Topic, Question: ap.Question, Text: ap.Text,
 	})
 	if err != nil {
-		return protocol.Envelope{}, err
+		return Sent{}, err
 	}
 	argv := b.Config.Escalate.Command
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
@@ -400,24 +452,76 @@ func (b *Bot) Approve(ctx context.Context, id string) (protocol.Envelope, error)
 		cmd.Stderr = os.Stderr
 	}
 	if err := cmd.Run(); err != nil {
-		return protocol.Envelope{}, fmt.Errorf("escalate command %q: %w", argv[0], err)
+		return Sent{}, fmt.Errorf("escalate command %q: %w", argv[0], err)
 	}
 	text := strings.TrimSpace(out.String())
 	if text == "" {
-		return protocol.Envelope{}, fmt.Errorf("escalate command %q printed nothing; no reply sent", argv[0])
+		return Sent{}, fmt.Errorf("escalate command %q printed nothing; no reply sent", argv[0])
 	}
 	reply, err := a.Send(ctx, ap.From, text, SendOptions{ThreadID: ap.ThreadID, InReplyTo: ap.MessageID, Role: protocol.RoleAgent})
 	if err != nil {
-		return protocol.Envelope{}, err
+		return Sent{}, err
 	}
 	err = a.Store.AppendLog(Entry{
 		Time: a.now(), Type: LogApproved, From: ap.From, ID: ap.MessageID, ThreadID: ap.ThreadID,
-		Reply: text, ReplyID: reply.ID, Approval: ap.ID,
+		Reply: text, ReplyID: reply.Envelope.ID, Approval: ap.ID,
 	})
 	if err != nil {
 		return reply, err
 	}
 	return reply, a.Store.DeleteApproval(ap.ID)
+}
+
+// Trust pins the new keys a contact's held mail came with (SPEC §10.3), after the person
+// confirmed the change, then runs the held items through the pipeline again, oldest first,
+// and returns the updated contact and what happened to them. A change seen only on a
+// message brings no encryption key, so the pinned one stays. Items that still do not match
+// the pinned keys are held again.
+func (b *Bot) Trust(ctx context.Context, address string) (Contact, []Result, error) {
+	a := b.Agent
+	addr, err := parsePeer(a, address)
+	if err != nil {
+		return Contact{}, nil, err
+	}
+	from := addr.String()
+	held, err := a.Store.HeldFrom(from)
+	if err != nil {
+		return Contact{}, nil, err
+	}
+	var c Contact
+	err = a.Store.Update(a.now(), func(s *State) error {
+		c = s.Contacts[from]
+		switch {
+		case c.PendingKey != "":
+			c.PublicKey = c.PendingKey
+			if c.PendingEncKey != "" {
+				c.EncKey = c.PendingEncKey
+			}
+			c.PendingKey, c.PendingEncKey, c.PinnedAt = "", "", a.now()
+			s.Contacts[from] = c
+		case len(held) == 0:
+			return fmt.Errorf("no held key change for %s", addr)
+		}
+		// Without a pending key, an earlier trust was interrupted: finish its replay.
+		return nil
+	})
+	if err != nil {
+		return c, nil, err
+	}
+	var results []Result
+	for _, h := range held {
+		r, err := b.handle(ctx, h.Item, true)
+		if err != nil {
+			return c, results, err
+		}
+		results = append(results, r)
+		if r.Action != LogKeyChanged {
+			if err := a.Store.DeleteHeld(from, h.EnvelopeID); err != nil {
+				return c, results, err
+			}
+		}
+	}
+	return c, results, nil
 }
 
 // Reject drops an approval without running anything.

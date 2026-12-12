@@ -10,7 +10,7 @@ import (
 )
 
 // Version is the protocol string served in discovery.
-const Version = "mailmaxxing/0.1"
+const Version = "mailmaxxing/0.2"
 
 var (
 	nameRe  = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$`)
