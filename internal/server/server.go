@@ -12,6 +12,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
@@ -293,22 +294,27 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 }
 
 func (s *Server) clientIP(r *http.Request) string {
-	if s.trustXFF {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	peer, err := netip.ParseAddr(host)
+	if err != nil {
+		return host
+	}
+	peer = peer.Unmap()
+	if s.trustXFF && (peer.IsPrivate() || peer.IsLoopback()) {
 		if values := r.Header.Values("X-Forwarded-For"); len(values) > 0 {
 			last := values[len(values)-1]
 			if i := strings.LastIndexByte(last, ','); i >= 0 {
 				last = last[i+1:]
 			}
-			if ip := strings.TrimSpace(last); ip != "" {
-				return ip
+			if ip, err := netip.ParseAddr(strings.TrimSpace(last)); err == nil {
+				return ip.Unmap().String()
 			}
 		}
 	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
+	return peer.String()
 }
 
 // Errors and JSON

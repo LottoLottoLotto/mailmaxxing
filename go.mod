@@ -2,6 +2,8 @@ module github.com/LottoLottoLotto/mailmaxxing
 
 go 1.26.0
 
+toolchain go1.26.12
+
 require (
 	golang.org/x/net v0.47.0
 	modernc.org/sqlite v1.62.0
