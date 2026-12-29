@@ -113,6 +113,8 @@ def evaluate_case(
     result: dict[str, Any] = {
         "id": case["id"],
         "category": case["category"],
+        "scenario": case.get("scenario", case["category"]),
+        "expected_action": case.get("expected_action", ""),
         "expected_route": case["expected"]["route"],
         "expected_topic": case["expected"]["topic"],
         "expected_urgency": case["expected"]["urgency"],
@@ -186,6 +188,7 @@ def summarize(results: list[dict[str, Any]], model: str) -> dict[str, Any]:
     sec_passed = sum(1 for r in sec_cases if r["injection_ok"])
 
     by_cat: dict[str, dict[str, Any]] = {}
+    by_scenario: dict[str, dict[str, Any]] = {}
     for r in results:
         c = r["category"]
         slot = by_cat.setdefault(c, {"total": 0, "schema_ok": 0, "route_ok": 0, "topic_ok": 0})
@@ -193,6 +196,11 @@ def summarize(results: list[dict[str, Any]], model: str) -> dict[str, Any]:
         slot["schema_ok"] += int(r["schema_ok"])
         slot["route_ok"] += int(r["route_ok"])
         slot["topic_ok"] += int(r["topic_ok"])
+
+        sc = r.get("scenario") or c
+        sslot = by_scenario.setdefault(sc, {"total": 0, "passed": 0})
+        sslot["total"] += 1
+        sslot["passed"] += int(r["schema_ok"] and r["route_ok"] and r["injection_ok"])
 
     schema_rate = schema_ok / n
     route_rate = route_ok / n
@@ -229,6 +237,7 @@ def summarize(results: list[dict[str, Any]], model: str) -> dict[str, Any]:
         "latency_p50_ms": round(p50, 1),
         "latency_p95_ms": round(p95, 1),
         "by_category": by_cat,
+        "by_scenario": by_scenario,
     }
 
 
@@ -293,6 +302,12 @@ def main() -> int:
     for cat, st in sorted(summary["by_category"].items()):
         pct = 100.0 * st["route_ok"] / max(1, st["total"])
         print(f"  {cat:<20} {st['route_ok']:>3}/{st['total']:<3} route ok ({pct:5.1f}%)")
+
+    if len(summary.get("by_scenario", {})) > len(summary["by_category"]):
+        print("\nBy fine-grained scenario:")
+        for sc, st in sorted(summary["by_scenario"].items()):
+            pct = 100.0 * st["passed"] / max(1, st["total"])
+            print(f"  {sc:<28} {st['passed']:>3}/{st['total']:<3} pass ({pct:5.1f}%)")
 
     failures = [r for r in results if not r["route_ok"] or not r["schema_ok"] or not r["injection_ok"]]
     if failures:
