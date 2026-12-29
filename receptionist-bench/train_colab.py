@@ -188,13 +188,25 @@ def main() -> None:
         full_finetuning=False,
     )
 
-    print("\n=== Evaluating BASE model before fine-tuning ===")
-    before = eval_local_model(model, tokenizer, eval_file, out_dir / "eval_before.json")
-    print("BEFORE (eval):", json.dumps(before, indent=2))
+    before_path = out_dir / "eval_before.json"
+    before_real_path = out_dir / "realistic_before.json"
+    if before_path.exists():
+        before = json.loads(before_path.read_text(encoding="utf-8"))["summary"]
+        print("\n=== Reusing cached BASE eval (eval_before.json) ===", flush=True)
+        print("BEFORE (eval):", json.dumps(before, indent=2), flush=True)
+    else:
+        print("\n=== Evaluating BASE model before fine-tuning ===", flush=True)
+        before = eval_local_model(model, tokenizer, eval_file, before_path)
+        print("BEFORE (eval):", json.dumps(before, indent=2), flush=True)
+
     before_real = None
     if real_eval_file.exists():
-        before_real = eval_local_model(model, tokenizer, real_eval_file, out_dir / "realistic_before.json")
-        print("BEFORE (realistic):", json.dumps(before_real, indent=2))
+        if before_real_path.exists():
+            before_real = json.loads(before_real_path.read_text(encoding="utf-8"))["summary"]
+            print("BEFORE (realistic, cached):", json.dumps(before_real, indent=2), flush=True)
+        else:
+            before_real = eval_local_model(model, tokenizer, real_eval_file, before_real_path)
+            print("BEFORE (realistic):", json.dumps(before_real, indent=2), flush=True)
 
     model = FastModel.get_peft_model(
         model,
@@ -239,7 +251,7 @@ def main() -> None:
         args=SFTConfig(
             output_dir=str(out_dir / "checkpoints"),
             dataset_text_field="text",
-            max_seq_length=2048,
+            max_length=2048,
             per_device_train_batch_size=batch_size,
             gradient_accumulation_steps=grad_accum,
             warmup_ratio=0.05,
@@ -255,7 +267,7 @@ def main() -> None:
             weight_decay=0.01,
             lr_scheduler_type="cosine",
             bf16=torch.cuda.is_bf16_supported(),
-            fp16=not torch.cuda.is_bf16_supported(),
+            fp16=False,
             seed=2026,
             report_to="none",
         ),
