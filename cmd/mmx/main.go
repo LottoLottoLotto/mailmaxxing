@@ -47,6 +47,8 @@ var commands = map[string]command{
 	"approvals":   {"approvals", "list escalated messages waiting for approval", (*cli).approvals},
 	"approve":     {"approve <id>", "run the escalate command and send its output as the reply", (*cli).approve},
 	"reject":      {"reject <id>", "drop an escalated message", (*cli).reject},
+	"version":     {"version", "print the mmx version and protocol version", (*cli).versionCmd},
+	"update":      {"update [--dry-run] [--version TAG]", "download and install the latest mmx release (SHA-256 verified)", (*cli).updateCmd},
 }
 
 func main() {

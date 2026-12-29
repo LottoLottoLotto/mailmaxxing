@@ -31,7 +31,7 @@ jobs:
               mkdir -p "build/$name"
               for cmd in mmx mmxd mmx-conformance; do
                 CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \
-                  go build -trimpath -ldflags="-s -w" -o "build/$name/$cmd$ext" "./cmd/$cmd"
+                  go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o "build/$name/$cmd$ext" "./cmd/$cmd"
               done
               cp LICENSE README.md SPEC.md "build/$name/"
               if [ "$os" = windows ]; then
