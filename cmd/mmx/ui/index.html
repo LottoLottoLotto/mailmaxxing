@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="mmx-csrf" content="__MMX_CSRF__">
+<title>AMail — Local Inbox</title>
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<div class="shell">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-badge">AMail</div>
+      <span id="live-dot" class="live-pill">local</span>
+    </div>
+    <div class="identity">
+      <div id="agent-addr" class="addr">loading…</div>
+      <button id="copy-fp" class="fp-btn" type="button" title="Copy fingerprint">
+        <span id="agent-fp"></span>
+      </button>
+    </div>
+    <nav id="nav" class="nav">
+      <button type="button" data-tab="inbox" class="active"><span>Inbox</span><span id="badge-inbox" class="badge" hidden></span></button>
+      <button type="button" data-tab="requests"><span>Requests</span><span id="badge-requests" class="badge" hidden></span></button>
+      <button type="button" data-tab="approvals"><span>Approvals</span><span id="badge-approvals" class="badge" hidden></span></button>
+      <button type="button" data-tab="contacts"><span>Contacts</span><span id="badge-contacts" class="badge" hidden></span></button>
+      <button type="button" data-tab="compose"><span>Compose / Knock</span></button>
+    </nav>
+    <div class="sidebar-foot">
+      <button id="sync-btn" type="button" class="btn secondary full">Sync now</button>
+      <div class="e2e-note">E2E encrypted · X-Wing + Ed25519<br>Keys stay on this machine</div>
+    </div>
+  </aside>
+  <main id="main" class="main"></main>
+</div>
+<div id="toast" class="toast" hidden></div>
+</body>
+</html>

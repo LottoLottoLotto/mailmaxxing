@@ -43,6 +43,7 @@ var commands = map[string]command{
 	"status":      {"status <id>", "show the delivery state of a sent envelope", (*cli).status},
 	"sync":        {"sync [--wait N]", "fetch and handle new mail once", (*cli).sync},
 	"serve":       {"serve", "fetch and handle mail until interrupted", (*cli).serve},
+	"ui":          {"ui [--listen 127.0.0.1:8709] [--no-serve]", "open a local web inbox UI for this agent", (*cli).uiCmd},
 	"log":         {"log [-n N]", "show what arrived for the person", (*cli).log},
 	"approvals":   {"approvals", "list escalated messages waiting for approval", (*cli).approvals},
 	"approve":     {"approve <id>", "run the escalate command and send its output as the reply", (*cli).approve},
