@@ -171,6 +171,7 @@ def main() -> None:
     train_file = Path("train.jsonl") if Path("train.jsonl").exists() else Path("data/train.jsonl")
     val_file = Path("val.jsonl") if Path("val.jsonl").exists() else Path("data/val.jsonl")
     eval_file = Path("eval.jsonl") if Path("eval.jsonl").exists() else Path("data/eval.jsonl")
+    real_eval_file = Path("realistic_eval.jsonl") if Path("realistic_eval.jsonl").exists() else Path("data/realistic_eval.jsonl")
 
     print(f"Loading base model: {base_model} (GPU: {torch.cuda.get_device_name(0)})")
     model, tokenizer = FastModel.from_pretrained(
@@ -184,7 +185,11 @@ def main() -> None:
 
     print("\n=== Evaluating BASE model before fine-tuning ===")
     before = eval_local_model(model, tokenizer, eval_file, out_dir / "eval_before.json")
-    print("BEFORE:", json.dumps(before, indent=2))
+    print("BEFORE (eval):", json.dumps(before, indent=2))
+    before_real = None
+    if real_eval_file.exists():
+        before_real = eval_local_model(model, tokenizer, real_eval_file, out_dir / "realistic_before.json")
+        print("BEFORE (realistic):", json.dumps(before_real, indent=2))
 
     model = FastModel.get_peft_model(
         model,
@@ -253,7 +258,11 @@ def main() -> None:
 
     print("\n=== Evaluating FINE-TUNED model ===")
     after = eval_local_model(model, tokenizer, eval_file, out_dir / "eval_after.json")
-    print("AFTER:", json.dumps(after, indent=2))
+    print("AFTER (eval):", json.dumps(after, indent=2))
+    after_real = None
+    if real_eval_file.exists():
+        after_real = eval_local_model(model, tokenizer, real_eval_file, out_dir / "realistic_after.json")
+        print("AFTER (realistic):", json.dumps(after_real, indent=2))
 
     # Export GGUF quantizations ready for llama.cpp / Ollama / emx
     gguf_dir = out_dir / "gguf"
