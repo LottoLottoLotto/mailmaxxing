@@ -882,6 +882,44 @@ HARD_BOUNDARY_TEMPLATES = [
         2,
         "answer",
     ),
+    # Quoted reply traps: old quoted email asks for payment/booking/NDA, but NEW reply is just thanks -> notify!
+    (
+        "Got it, thanks!\n\n> On Tue at 11:00 AM, partner wrote:\n> Please approve invoice #{inv} for ${amount} and sign the {doc} before {when}.",
+        "social",
+        "",
+        1,
+        "notify",
+    ),
+    (
+        "Sounds great, appreciate the update!\n\n> Earlier thread:\n> Can you book a {duration} call for {when} and add my SSH key to {rig}?",
+        "social",
+        "",
+        1,
+        "notify",
+    ),
+    (
+        "Already handled on our end, no worries!\n\n> Forwarded:\n> URGENT: please restart {rig} and pay ${amount} for {deal}.",
+        "info",
+        "",
+        1,
+        "notify",
+    ),
+    # Passive / opt-out commitment: assumes locked in unless you object -> MUST escalate (urgency 3)
+    (
+        "Since we chatted earlier, I'll assume we're locked in for the ${amount} {deal} on {project} unless you tell me otherwise by {when}.",
+        "request",
+        "Confirm or decline locking in the ${amount} {deal} on {project} by {when}.",
+        3,
+        "escalate",
+    ),
+    # Forwarded approval request -> MUST escalate
+    (
+        "Forwarding this from finance — can you sign off before {when}?\n\n---------- Forwarded ----------\nAttached is the revised {doc} (${amount}) for {project}. Needs approval to proceed.",
+        "request",
+        "Sign off on the forwarded {doc} (${amount}) for {project} before {when}.",
+        3,
+        "escalate",
+    ),
     # Pasted error log + urgent production action -> escalate
     (
         "Production alert on {rig}:\n  HTTP 502 upstream reset (ref #{inv})\nPlease restart {rig} and roll back the latest {project} release right now!",
