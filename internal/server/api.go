@@ -1,9 +1,12 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -98,6 +101,10 @@ func (s *Server) createAgent(w http.ResponseWriter, r *http.Request, acct store.
 		writeError(w, errorf(http.StatusForbidden, "name_reserved", "The name %s is reserved on this server", name))
 		return
 	}
+	if err := s.checkExternalName(r.Context(), name, acct.Name); err != nil {
+		s.fail(w, r, err)
+		return
+	}
 	now := currentTime()
 	agent := store.Agent{Name: name, Account: acct.Name, PublicKey: req.PublicKey, CreatedAt: now}
 	err := s.store.Update(r.Context(), func(tx *store.Tx) error {
@@ -130,6 +137,55 @@ func (s *Server) createAgent(w http.ResponseWriter, r *http.Request, acct store.
 		return
 	}
 	writeJSON(w, http.StatusCreated, s.agentJSON(agent))
+}
+
+func (s *Server) checkExternalName(ctx context.Context, name, account string) error {
+	if s.nameCheckURL == "" {
+		return nil
+	}
+	u, err := url.Parse(s.nameCheckURL)
+	if err != nil {
+		s.log.Warn("name check url parse failed", "err", err)
+		return errorf(http.StatusServiceUnavailable, "name_check_unavailable", "Could not verify whether %s is available; try again shortly", name)
+	}
+	q := u.Query()
+	q.Set("name", name)
+	q.Set("account", account)
+	u.RawQuery = q.Encode()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return errorf(http.StatusServiceUnavailable, "name_check_unavailable", "Could not verify whether %s is available; try again shortly", name)
+	}
+	if s.nameCheckSecret != "" {
+		req.Header.Set("Authorization", "Bearer "+s.nameCheckSecret)
+	}
+	resp, err := s.nameCheckClient.Do(req)
+	if err != nil {
+		s.log.Warn("name check request failed", "name", name, "account", account, "err", err)
+		return errorf(http.StatusServiceUnavailable, "name_check_unavailable", "Could not verify whether %s is available; try again shortly", name)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		s.log.Warn("name check non-200", "name", name, "account", account, "status", resp.StatusCode)
+		return errorf(http.StatusServiceUnavailable, "name_check_unavailable", "Could not verify whether %s is available; try again shortly", name)
+	}
+	var result struct {
+		Allowed bool   `json:"allowed"`
+		Message string `json:"message"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxSmallBody)).Decode(&result); err != nil {
+		s.log.Warn("name check bad json", "name", name, "account", account, "err", err)
+		return errorf(http.StatusServiceUnavailable, "name_check_unavailable", "Could not verify whether %s is available; try again shortly", name)
+	}
+	if !result.Allowed {
+		msg := strings.TrimSpace(result.Message)
+		if msg == "" {
+			msg = "The name " + name + " is reserved for another user"
+		}
+		return errorf(http.StatusForbidden, "name_reserved", "%s", msg)
+	}
+	return nil
 }
 
 func (s *Server) listAgents(w http.ResponseWriter, r *http.Request, acct store.Account) {

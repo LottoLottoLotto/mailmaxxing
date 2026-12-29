@@ -42,6 +42,13 @@ type Config struct {
 	Limits            Limits
 	// ReservedNames are agent names no account may register, besides DefaultReservedNames.
 	ReservedNames []string
+	// NameCheckURL, if non-empty, is queried before creating an agent:
+	//   GET <NameCheckURL>?name=<name>&account=<account>
+	// with optional Authorization: Bearer <NameCheckSecret>.
+	// The endpoint answers 200 {"allowed": true|false, "message": "..."}.
+	// Non-200 or unreachable responses fail closed with 503.
+	NameCheckURL    string
+	NameCheckSecret string
 }
 
 // Limits are the server's rate limits. Zero fields take the DefaultLimits value.
@@ -109,6 +116,9 @@ type Server struct {
 	directoryByIP      *limiter
 	limits             Limits
 	reserved           map[string]bool
+	nameCheckURL       string
+	nameCheckSecret    string
+	nameCheckClient    *http.Client
 }
 
 // New checks cfg and returns a server.
@@ -120,6 +130,12 @@ func New(cfg Config) (*Server, error) {
 	if err != nil || (api.Scheme != "https" && api.Scheme != "http") || api.Host == "" ||
 		api.User != nil || api.RawQuery != "" || api.Fragment != "" || strings.ContainsAny(api.Path, "{}") {
 		return nil, fmt.Errorf("invalid API URL %q: want an absolute http(s) URL without query", cfg.APIURL)
+	}
+	if cfg.NameCheckURL != "" {
+		u, err := url.Parse(cfg.NameCheckURL)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+			return nil, fmt.Errorf("invalid name check URL %q: want an absolute http(s) URL", cfg.NameCheckURL)
+		}
 	}
 	if cfg.Store == nil || cfg.Key.Private == nil {
 		return nil, errors.New("server needs a store and a signing key")
@@ -177,6 +193,14 @@ func New(cfg Config) (*Server, error) {
 		directoryByIP:      newLimiter(limits.DirectoryPerIPPerMinute, time.Minute),
 		limits:             limits,
 		reserved:           reserved,
+		nameCheckURL:       cfg.NameCheckURL,
+		nameCheckSecret:    cfg.NameCheckSecret,
+		nameCheckClient: &http.Client{
+			Timeout: 3 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}
 	s.resolver = &resolver{
 		client:   s.client,

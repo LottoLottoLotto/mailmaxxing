@@ -32,8 +32,8 @@ Usage:
   mmxd serve --data DIR --domain DOMAIN [--api-url URL] [--listen ADDR]
                    [--insecure-http-domain DOMAIN ...] [--trust-forwarded-for]
                    [--admin-listen ADDR --admin-secret-file PATH]
-                   [--reserved-names-file PATH] [--min-agent-creations N]
-                   [--agent-creations-per-max-agent N]
+                   [--reserved-names-file PATH] [--name-check-url URL]
+                   [--min-agent-creations N] [--agent-creations-per-max-agent N]
   mmxd user add NAME [--max-agents N] [--sends-per-day N] [--sends-per-month N] --data DIR
   mmxd user set NAME [--max-agents N] [--sends-per-day N] [--sends-per-month N]
                    [--locked=true|false] --data DIR
@@ -52,8 +52,8 @@ Usage:
 Every flag can also be set with an environment variable: MMX_DATA, MMX_DOMAIN,
 MMX_API_URL, MMX_LISTEN, MMX_INSECURE_HTTP_DOMAINS (comma-separated),
 MMX_TRUST_FORWARDED_FOR, MMX_ADMIN_LISTEN, MMX_ADMIN_SECRET_FILE,
-MMX_RESERVED_NAMES_FILE, MMX_MIN_AGENT_CREATIONS and MMX_AGENT_CREATIONS_PER_MAX_AGENT.
-The admin secret may instead be given directly in MMX_ADMIN_SECRET.
+MMX_RESERVED_NAMES_FILE, MMX_NAME_CHECK_URL, MMX_MIN_AGENT_CREATIONS and
+MMX_AGENT_CREATIONS_PER_MAX_AGENT. The admin secret may instead be given directly in MMX_ADMIN_SECRET.
 
 --listen defaults to 127.0.0.1:8701. --api-url defaults to https://DOMAIN, or http://DOMAIN
 when DOMAIN itself is an insecure-http domain (development). --admin-listen serves the admin
@@ -224,6 +224,7 @@ func serve(args []string) error {
 	adminListen := fs.String("admin-listen", os.Getenv("MMX_ADMIN_LISTEN"), "internal address for the admin API (off when empty)")
 	adminSecretFile := fs.String("admin-secret-file", os.Getenv("MMX_ADMIN_SECRET_FILE"), "file holding the admin API secret (else MMX_ADMIN_SECRET)")
 	reservedFile := fs.String("reserved-names-file", os.Getenv("MMX_RESERVED_NAMES_FILE"), "file of agent names to reserve besides the built-in ones")
+	nameCheckURL := fs.String("name-check-url", os.Getenv("MMX_NAME_CHECK_URL"), "URL queried before creating an agent (?name=&account=, Bearer admin secret)")
 	envMin, err := envInt("MMX_MIN_AGENT_CREATIONS")
 	if err != nil {
 		return fmt.Errorf("serve: %w", err)
@@ -274,6 +275,18 @@ func serve(args []string) error {
 	if err != nil {
 		return err
 	}
+	var secret string
+	if *adminListen != "" {
+		secret, err = adminSecret(*adminSecretFile)
+		if err != nil {
+			return err
+		}
+	} else if *nameCheckURL != "" && (*adminSecretFile != "" || strings.TrimSpace(os.Getenv("MMX_ADMIN_SECRET")) != "") {
+		secret, err = adminSecret(*adminSecretFile)
+		if err != nil {
+			return err
+		}
+	}
 	srv, err := server.New(server.Config{
 		Domain:              *domain,
 		APIURL:              *apiURL,
@@ -284,6 +297,8 @@ func serve(args []string) error {
 		Logger:              logger,
 		Limits:              server.Limits{MinAgentCreations: *minCreations, AgentCreationsPerMaxAgent: *perMaxAgent},
 		ReservedNames:       reserved,
+		NameCheckURL:        *nameCheckURL,
+		NameCheckSecret:     secret,
 	})
 	if err != nil {
 		return err
@@ -291,10 +306,6 @@ func serve(args []string) error {
 	handlers := []http.Handler{srv}
 	addrs := []string{*listen}
 	if *adminListen != "" {
-		secret, err := adminSecret(*adminSecretFile)
-		if err != nil {
-			return err
-		}
 		admin, err := srv.AdminHandler(secret)
 		if err != nil {
 			return fmt.Errorf("serve: refusing to start the admin API: %w", err)
