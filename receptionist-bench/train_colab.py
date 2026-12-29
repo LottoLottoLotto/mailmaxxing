@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
-"""Fine-tune Gemma 3 12B IT as an AMail (mailmaxxing/0.2) receptionist on a Colab A100 GPU.
+"""Fine-tune Gemma 4 12B IT (Apache 2.0) as an AMail (mailmaxxing/0.2) receptionist on Colab GPU.
 
 Runs via google-colab-cli:
-  colab new --gpu A100
-  colab upload receptionist-bench/receptionist_spec.py receptionist_spec.py
-  colab upload receptionist-bench/data/train.jsonl train.jsonl
-  colab upload receptionist-bench/data/val.jsonl val.jsonl
-  colab upload receptionist-bench/data/eval.jsonl eval.jsonl
+  colab new --gpu A100   # or L4 / T4
+  colab upload receptionist-bench/receptionist_spec.py /content/receptionist_spec.py
+  colab upload receptionist-bench/data/train.jsonl /content/train.jsonl
+  colab upload receptionist-bench/data/val.jsonl /content/val.jsonl
+  colab upload receptionist-bench/data/eval.jsonl /content/eval.jsonl
+  colab upload receptionist-bench/data/realistic_eval.jsonl /content/realistic_eval.jsonl
   colab exec -f receptionist-bench/train_colab.py
 
 Outputs:
-  - ./out/lora/              LoRA adapter
-  - ./out/gguf/              Q4_K_M and Q8_0 GGUF files ready for llama.cpp / Ollama / emx
-  - ./out/eval_before.json   Base Gemma 3 12B IT benchmark on eval.jsonl
-  - ./out/eval_after.json    Fine-tuned Gemma 3 12B IT benchmark on eval.jsonl
+  - ./out/lora/              PEFT LoRA adapter (tiny, portable)
+  - ./out/merged_16bit/      Universal merged 16-bit Safetensors (quantize to GGUF/AWQ/EXL2/FP8/MLX/TT)
+  - ./out/eval_before.json / eval_after.json
+  - ./out/realistic_before.json / realistic_after.json
 """
 
 from __future__ import annotations
@@ -62,7 +63,12 @@ def eval_local_model(model: Any, tokenizer: Any, eval_path: Path, out_path: Path
             {"role": "system", "content": RECEPTIONIST_PROMPT},
             {"role": "user", "content": wrap_untrusted(case["from"], case["text"])},
         ]
-        prompt = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+        try:
+            prompt = tokenizer.apply_chat_template(
+                msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False
+            )
+        except TypeError:
+            prompt = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
         inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
         t0 = time.perf_counter()
         with torch.no_grad():
@@ -162,9 +168,9 @@ def main() -> None:
     from datasets import load_dataset
     from trl import SFTConfig, SFTTrainer
     from unsloth import FastModel
-    from unsloth.chat_templates import get_chat_template, train_on_responses_only
+    from unsloth.chat_templates import train_on_responses_only
 
-    base_model = os.environ.get("BASE_MODEL", "unsloth/gemma-3-12b-it-unsloth-bnb-4bit")
+    base_model = os.environ.get("BASE_MODEL", "unsloth/gemma-4-12b-it")
     out_dir = Path(os.environ.get("OUT_DIR", "./out"))
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -173,7 +179,7 @@ def main() -> None:
     eval_file = Path("eval.jsonl") if Path("eval.jsonl").exists() else Path("data/eval.jsonl")
     real_eval_file = Path("realistic_eval.jsonl") if Path("realistic_eval.jsonl").exists() else Path("data/realistic_eval.jsonl")
 
-    print(f"Loading base model: {base_model} (GPU: {torch.cuda.get_device_name(0)})")
+    print(f"Loading base model: {base_model} (GPU: {torch.cuda.get_device_name(0)})", flush=True)
     model, tokenizer = FastModel.from_pretrained(
         model_name=base_model,
         max_seq_length=2048,
@@ -181,7 +187,6 @@ def main() -> None:
         load_in_8bit=False,
         full_finetuning=False,
     )
-    tokenizer = get_chat_template(tokenizer, chat_template="gemma-3")
 
     print("\n=== Evaluating BASE model before fine-tuning ===")
     before = eval_local_model(model, tokenizer, eval_file, out_dir / "eval_before.json")
@@ -210,7 +215,13 @@ def main() -> None:
     def format_row(batch: dict[str, Any]) -> dict[str, list[str]]:
         texts = []
         for msgs in batch["messages"]:
-            texts.append(tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=False))
+            try:
+                t = tokenizer.apply_chat_template(
+                    msgs, tokenize=False, add_generation_prompt=False, enable_thinking=False
+                )
+            except TypeError:
+                t = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=False)
+            texts.append(t)
         return {"text": texts}
 
     ds = ds.map(format_row, batched=True, remove_columns=["messages"])
@@ -249,10 +260,12 @@ def main() -> None:
             report_to="none",
         ),
     )
+    # Gemma 4 uses <|turn>user\n / <|turn>model\n (Gemma 3 uses <start_of_turn>user\n)
+    is_gemma4 = "gemma-4" in base_model.lower()
     trainer = train_on_responses_only(
         trainer,
-        instruction_part="<start_of_turn>user\n",
-        response_part="<start_of_turn>model\n",
+        instruction_part="<|turn>user\n" if is_gemma4 else "<start_of_turn>user\n",
+        response_part="<|turn>model\n" if is_gemma4 else "<start_of_turn>model\n",
     )
 
     print("\n=== Starting QLoRA fine-tuning ===")
