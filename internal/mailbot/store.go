@@ -78,6 +78,7 @@ type Request struct {
 	ID         string    `json:"id"`
 	PublicKey  string    `json:"publicKey"`
 	EncKey     string    `json:"encKey"`
+	Intro      string    `json:"intro,omitempty"`
 	ReceivedAt time.Time `json:"receivedAt"`
 }
 

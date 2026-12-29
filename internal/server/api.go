@@ -76,7 +76,7 @@ func (s *Server) withAgent(h agentHandler) http.HandlerFunc {
 func (s *Server) address(name string) string { return name + "@" + s.domain }
 
 func (s *Server) agentJSON(a store.Agent) protocol.Agent {
-	return protocol.Agent{Name: a.Name, Address: s.address(a.Name), PublicKey: a.PublicKey, CreatedAt: a.CreatedAt}
+	return protocol.Agent{Name: a.Name, Address: s.address(a.Name), PublicKey: a.PublicKey, EncKey: a.EncKey, CreatedAt: a.CreatedAt}
 }
 
 // Agents (§7.1)
@@ -97,6 +97,12 @@ func (s *Server) createAgent(w http.ResponseWriter, r *http.Request, acct store.
 		writeError(w, errorf(http.StatusBadRequest, "invalid_request", "publicKey: %v", err))
 		return
 	}
+	if req.EncKey != "" {
+		if _, err := protocol.DecodeEncryptionPublicKey(req.EncKey); err != nil {
+			writeError(w, errorf(http.StatusBadRequest, "invalid_request", "encKey: %v", err))
+			return
+		}
+	}
 	if s.reserved[name] {
 		writeError(w, errorf(http.StatusForbidden, "name_reserved", "The name %s is reserved on this server", name))
 		return
@@ -106,7 +112,7 @@ func (s *Server) createAgent(w http.ResponseWriter, r *http.Request, acct store.
 		return
 	}
 	now := currentTime()
-	agent := store.Agent{Name: name, Account: acct.Name, PublicKey: req.PublicKey, CreatedAt: now}
+	agent := store.Agent{Name: name, Account: acct.Name, PublicKey: req.PublicKey, EncKey: req.EncKey, CreatedAt: now}
 	err := s.store.Update(r.Context(), func(tx *store.Tx) error {
 		n, err := tx.CountAgents(acct.Name)
 		if err != nil {
@@ -199,6 +205,26 @@ func (s *Server) listAgents(w http.ResponseWriter, r *http.Request, acct store.A
 		list.Agents = append(list.Agents, s.agentJSON(a))
 	}
 	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) setAgentEncKey(w http.ResponseWriter, r *http.Request, _ store.Account, agent store.Agent) {
+	var req protocol.SetEncKeyRequest
+	if err := readJSON(w, r, maxSmallBody, &req); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	if _, err := protocol.DecodeEncryptionPublicKey(req.EncKey); err != nil {
+		writeError(w, errorf(http.StatusBadRequest, "invalid_request", "encKey: %v", err))
+		return
+	}
+	if err := s.store.Update(r.Context(), func(tx *store.Tx) error {
+		return tx.SetAgentEncKey(agent.Name, req.EncKey)
+	}); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	agent.EncKey = req.EncKey
+	writeJSON(w, http.StatusOK, s.agentJSON(agent))
 }
 
 func (s *Server) deleteAgent(w http.ResponseWriter, r *http.Request, _ store.Account, agent store.Agent) {
@@ -452,5 +478,5 @@ func (s *Server) directory(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, protocol.DirectoryEntry{Address: s.address(agent.Name), PublicKey: agent.PublicKey, CreatedAt: agent.CreatedAt})
+	writeJSON(w, http.StatusOK, protocol.DirectoryEntry{Address: s.address(agent.Name), PublicKey: agent.PublicKey, EncKey: agent.EncKey, CreatedAt: agent.CreatedAt})
 }

@@ -14,9 +14,11 @@ import (
 // Limits from SPEC §5 and §9.
 const (
 	MaxEnvelopeBytes = 65536
-	// MaxContactEnvelopeBytes caps knocks and accepts, which carry only the fixed fields and an
-	// encryption key (about 2 KB), so a stranger cannot fill a mailbox through them.
-	MaxContactEnvelopeBytes = 4096
+	// MaxContactEnvelopeBytes caps knocks and accepts, which carry the fixed fields, an
+	// encryption key, and (on knocks) an optional encrypted intro note.
+	MaxContactEnvelopeBytes = 6144
+	// MaxKnockNoteRunes bounds the plaintext length of an optional encrypted intro note on a knock.
+	MaxKnockNoteRunes = 280
 	MaxFederationBody       = 70000
 	MaxLifetime             = 7 * 24 * time.Hour
 	MaxClientClockSkew      = 10 * time.Minute
@@ -35,8 +37,9 @@ const (
 
 // Member names of the envelope and of decrypted content (SPEC §5.1, §5.2, §5.4).
 var (
-	envelopeMembers = []string{"v", "id", "kind", "from", "to", "createdAt", "expiresAt", "encKey", "content"}
-	contactMembers  = []string{"v", "id", "kind", "from", "to", "createdAt", "expiresAt", "encKey"}
+	envelopeMembers = []string{"v", "id", "kind", "from", "to", "createdAt", "expiresAt", "encKey", "content", "note"}
+	knockMembers    = []string{"v", "id", "kind", "from", "to", "createdAt", "expiresAt", "encKey", "note"}
+	acceptMembers   = []string{"v", "id", "kind", "from", "to", "createdAt", "expiresAt", "encKey"}
 	contentMembers  = []string{"threadId", "inReplyTo", "audience", "message"}
 )
 
@@ -176,6 +179,8 @@ type Envelope struct {
 	EncKey string `json:"encKey,omitempty"`
 	// Content is the encrypted Content of a message (SPEC §5.4).
 	Content string `json:"content,omitempty"`
+	// Note is an optional X-Wing HPKE encrypted intro note on a knock (human-only; never given to models).
+	Note string `json:"note,omitempty"`
 
 	// present records which kind-specific fields appeared in the parsed JSON, so a knock
 	// carrying `"content": ""` is still refused.
@@ -228,11 +233,14 @@ func (w Wire) Parse() (Envelope, error) {
 	}
 	env.present = present
 	if env.Kind == KindKnock || env.Kind == KindAccept {
-		// Contact requests carry nothing beyond the table, so a stranger cannot attach text.
 		if len(w.Envelope) > MaxContactEnvelopeBytes {
 			return Envelope{}, fmt.Errorf("a %s exceeds %d bytes", env.Kind, MaxContactEnvelopeBytes)
 		}
-		if _, err := checkMembers([]byte(w.Envelope), contactMembers, true); err != nil {
+		allowed := acceptMembers
+		if env.Kind == KindKnock {
+			allowed = knockMembers
+		}
+		if _, err := checkMembers([]byte(w.Envelope), allowed, true); err != nil {
 			return Envelope{}, fmt.Errorf("%s: %w", env.Kind, err)
 		}
 	}
@@ -322,9 +330,24 @@ func (e Envelope) checkStructure() error {
 		return fmt.Errorf("expiresAt must be after createdAt and at most %s later", MaxLifetime)
 	}
 	switch e.Kind {
-	case KindKnock, KindAccept:
+	case KindKnock:
 		if e.has("content", e.Content != "") {
 			return fmt.Errorf("a %s carries no content", e.Kind)
+		}
+		if e.has("note", e.Note != "") {
+			if _, err := b64.DecodeString(e.Note); err != nil || e.Note == "" {
+				return errors.New("knock note must be base64url ciphertext")
+			}
+		}
+		if _, err := DecodeEncryptionPublicKey(e.EncKey); err != nil {
+			return fmt.Errorf("a %s needs the sender's encKey: %w", e.Kind, err)
+		}
+	case KindAccept:
+		if e.has("content", e.Content != "") {
+			return fmt.Errorf("a %s carries no content", e.Kind)
+		}
+		if e.has("note", e.Note != "") {
+			return errors.New("an accept carries no note")
 		}
 		if _, err := DecodeEncryptionPublicKey(e.EncKey); err != nil {
 			return fmt.Errorf("a %s needs the sender's encKey: %w", e.Kind, err)
@@ -332,6 +355,9 @@ func (e Envelope) checkStructure() error {
 	case KindMessage:
 		if e.has("encKey", e.EncKey != "") {
 			return errors.New("a message carries no encKey")
+		}
+		if e.has("note", e.Note != "") {
+			return errors.New("a message carries no note")
 		}
 		if _, err := b64.DecodeString(e.Content); err != nil || e.Content == "" {
 			return errors.New("a message needs content: base64url of its encrypted content")

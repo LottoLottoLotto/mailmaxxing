@@ -274,9 +274,18 @@ func (b *Bot) decide(s *State, d delivery, now time.Time) (Entry, *job) {
 			return e, nil
 		}
 		req := Request{ID: env.ID, PublicKey: d.key, EncKey: env.EncKey, ReceivedAt: now}
+		noteHint := "accept with: mmx accept " + env.From
+		if env.Note != "" {
+			if intro, err := env.DecryptKnockNote(b.Agent.EncKey); err == nil && intro != "" {
+				req.Intro = intro
+				e.Text = intro
+			} else {
+				noteHint += " (encrypted intro note could not be decrypted)"
+			}
+		}
 		s.Requests[env.From] = req
 		e.Type, e.PublicKey, e.Fingerprint = LogKnock, d.key, req.Fingerprint(env.From)
-		e.Note = "accept with: mmx accept " + env.From
+		e.Note = noteHint
 		return e, nil
 
 	case protocol.KindAccept:

@@ -266,6 +266,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST "+v0+"/agents", s.withAccount(s.createAgent))
 	mux.HandleFunc("GET "+v0+"/agents", s.withAccount(s.listAgents))
 	mux.HandleFunc("DELETE "+v0+"/agents/{name}", s.withAgent(s.deleteAgent))
+	mux.HandleFunc("PUT "+v0+"/agents/{name}/enckey", s.withAgent(s.setAgentEncKey))
 	mux.HandleFunc("POST "+v0+"/agents/{name}/outbox", s.withAgent(s.postOutbox))
 	mux.HandleFunc("GET "+v0+"/agents/{name}/outbox/{id}", s.withAgent(s.getOutbox))
 	mux.HandleFunc("GET "+v0+"/agents/{name}/inbox", s.withAgent(s.getInbox))

@@ -85,10 +85,21 @@ func IsStatus(err error, status int) bool {
 	return errors.As(err, &e) && e.Status == status
 }
 
-// CreateAgent registers an agent with its public key (SPEC §7.1).
-func (c *Client) CreateAgent(ctx context.Context, name, publicKey string) (protocol.Agent, error) {
+// CreateAgent registers an agent with its public signing key and optional public encryption key (SPEC §7.1).
+func (c *Client) CreateAgent(ctx context.Context, name, publicKey string, encKey ...string) (protocol.Agent, error) {
+	req := protocol.CreateAgentRequest{Name: name, PublicKey: publicKey}
+	if len(encKey) > 0 {
+		req.EncKey = encKey[0]
+	}
 	var out protocol.Agent
-	err := c.do(ctx, http.MethodPost, "/v0/agents", protocol.CreateAgentRequest{Name: name, PublicKey: publicKey}, &out)
+	err := c.do(ctx, http.MethodPost, "/v0/agents", req, &out)
+	return out, err
+}
+
+// SetEncKey publishes an agent's public encryption key in its home server directory.
+func (c *Client) SetEncKey(ctx context.Context, name, encKey string) (protocol.Agent, error) {
+	var out protocol.Agent
+	err := c.do(ctx, http.MethodPut, agentPath(name, "enckey"), protocol.SetEncKeyRequest{EncKey: encKey}, &out)
 	return out, err
 }
 

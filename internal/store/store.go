@@ -411,6 +411,7 @@ type Agent struct {
 	Name      string
 	Account   string
 	PublicKey string
+	EncKey    string
 	CreatedAt time.Time
 }
 
@@ -425,8 +426,8 @@ func (t *Tx) Agent(name string) (Agent, error) { return getAgent(t.ctx, t.tx, na
 func getAgent(ctx context.Context, q querier, name string) (Agent, error) {
 	var a Agent
 	var created int64
-	err := q.QueryRowContext(ctx, `SELECT name, account, public_key, created_at FROM agents WHERE name = ? AND deleted_at IS NULL`, name).
-		Scan(&a.Name, &a.Account, &a.PublicKey, &created)
+	err := q.QueryRowContext(ctx, `SELECT name, account, public_key, enc_key, created_at FROM agents WHERE name = ? AND deleted_at IS NULL`, name).
+		Scan(&a.Name, &a.Account, &a.PublicKey, &a.EncKey, &created)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Agent{}, ErrNotFound
 	}
@@ -440,7 +441,7 @@ func (s *Store) Agents(ctx context.Context, account string) ([]Agent, error) {
 }
 
 func listAgents(ctx context.Context, q querier, account string) ([]Agent, error) {
-	rows, err := q.QueryContext(ctx, `SELECT name, account, public_key, created_at FROM agents
+	rows, err := q.QueryContext(ctx, `SELECT name, account, public_key, enc_key, created_at FROM agents
 		WHERE account = ? AND deleted_at IS NULL ORDER BY name`, account)
 	if err != nil {
 		return nil, err
@@ -450,7 +451,7 @@ func listAgents(ctx context.Context, q querier, account string) ([]Agent, error)
 	for rows.Next() {
 		var a Agent
 		var created int64
-		if err := rows.Scan(&a.Name, &a.Account, &a.PublicKey, &created); err != nil {
+		if err := rows.Scan(&a.Name, &a.Account, &a.PublicKey, &a.EncKey, &created); err != nil {
 			return nil, err
 		}
 		a.CreatedAt = fromMS(created)
@@ -475,9 +476,21 @@ func (t *Tx) CreateAgent(a Agent) error {
 	if n > 0 {
 		return ErrExists
 	}
-	_, err := t.tx.ExecContext(t.ctx, `INSERT INTO agents (name, account, public_key, created_at) VALUES (?, ?, ?, ?)`,
-		a.Name, a.Account, a.PublicKey, ms(a.CreatedAt))
+	_, err := t.tx.ExecContext(t.ctx, `INSERT INTO agents (name, account, public_key, enc_key, created_at) VALUES (?, ?, ?, ?, ?)`,
+		a.Name, a.Account, a.PublicKey, a.EncKey, ms(a.CreatedAt))
 	return err
+}
+
+// SetAgentEncKey updates the public encryption key published in the directory for a live agent.
+func (t *Tx) SetAgentEncKey(name, encKey string) error {
+	res, err := t.tx.ExecContext(t.ctx, `UPDATE agents SET enc_key = ? WHERE name = ? AND deleted_at IS NULL`, encKey, name)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // AgentCreationsSince counts the agents an account created at or after since, deleted ones

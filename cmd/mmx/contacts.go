@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/LottoLottoLotto/mailmaxxing/internal/mailbot"
@@ -13,7 +14,7 @@ import (
 func (c *cli) knock(ctx context.Context, args []string) error {
 	f := c.flags()
 	insecure := f.insecureFlag()
-	if err := c.parse(f, args, 1, 1); err != nil {
+	if err := c.parse(f, args, 1, -1); err != nil {
 		return err
 	}
 	in := c.useInsecure(*insecure)
@@ -22,7 +23,8 @@ func (c *cli) knock(ctx context.Context, args []string) error {
 		return err
 	}
 	a.Insecure = in
-	id, err := a.Knock(ctx, f.args[0])
+	note := strings.Join(f.args[1:], " ")
+	id, err := a.KnockWithNote(ctx, f.args[0], note)
 	if err != nil {
 		return err
 	}
@@ -65,6 +67,9 @@ func (c *cli) requests(ctx context.Context, args []string) error {
 	}
 	for _, r := range list {
 		fmt.Fprintf(c.stdout, "%s\tknocked %s\tfingerprint %s\n", r.Address, localTime(r.ReceivedAt), orDash(r.Fingerprint))
+		if r.Intro != "" {
+			fmt.Fprintf(c.stdout, "  note: %s\n", clean(r.Intro))
+		}
 	}
 	return nil
 }

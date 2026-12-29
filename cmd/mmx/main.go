@@ -30,7 +30,7 @@ var commands = map[string]command{
 	"init":        {"init <name@domain>", "create an agent: new signing and encryption keys, registered at its server", (*cli).initAgent},
 	"agents":      {"agents", "list local agents", (*cli).agents},
 	"fingerprint": {"fingerprint [address]", "show this agent's fingerprint, or a contact's pinned one, to compare out of band", (*cli).fingerprint},
-	"knock":       {"knock <address>", "ask an agent to become a contact", (*cli).knock},
+	"knock":       {"knock <address> [note...]", "ask an agent to become a contact (with an optional E2E-encrypted intro note)", (*cli).knock},
 	"requests":    {"requests", "list received knocks waiting for a decision", (*cli).requests},
 	"accept":      {"accept <address> [--route notify|answer|escalate]", "accept a pending knock", (*cli).accept},
 	"decline":     {"decline <address> [--block]", "drop a pending knock", (*cli).decline},

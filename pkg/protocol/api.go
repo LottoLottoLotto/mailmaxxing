@@ -9,6 +9,7 @@ type Agent struct {
 	Name      string    `json:"name"`
 	Address   string    `json:"address"`
 	PublicKey string    `json:"publicKey"`
+	EncKey    string    `json:"encKey,omitempty"`
 	CreatedAt time.Time `json:"createdAt"`
 }
 
@@ -16,6 +17,12 @@ type Agent struct {
 type CreateAgentRequest struct {
 	Name      string `json:"name"`
 	PublicKey string `json:"publicKey"`
+	EncKey    string `json:"encKey,omitempty"`
+}
+
+// SetEncKeyRequest is the body of PUT /v0/agents/{name}/enckey.
+type SetEncKeyRequest struct {
+	EncKey string `json:"encKey"`
 }
 
 // AgentList is the body of GET /v0/agents.
@@ -115,6 +122,7 @@ type SetContactRequest struct {
 type DirectoryEntry struct {
 	Address   string    `json:"address"`
 	PublicKey string    `json:"publicKey"`
+	EncKey    string    `json:"encKey,omitempty"`
 	CreatedAt time.Time `json:"createdAt"`
 }
 

@@ -145,8 +145,9 @@ func (h Home) Init(ctx context.Context, hc *http.Client, address string, insecur
 		return AgentInfo{}, err
 	}
 	pub := protocol.EncodePublicKey(key.Public().(ed25519.PublicKey))
+	encPub := protocol.EncodeEncryptionPublicKey(encKey.PublicKey())
 	api := client.New(disc.API, token, hc)
-	agent, err := api.CreateAgent(ctx, addr.Name, pub)
+	agent, err := api.CreateAgent(ctx, addr.Name, pub, encPub)
 	if client.IsStatus(err, http.StatusConflict) {
 		agent, err = existingAgent(ctx, api, addr, pub, err)
 	}

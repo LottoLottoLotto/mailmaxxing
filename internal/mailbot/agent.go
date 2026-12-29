@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/LottoLottoLotto/mailmaxxing/internal/client"
@@ -100,22 +101,41 @@ func parsePeer(a *Agent, address string) (protocol.Address, error) {
 	return addr, nil
 }
 
-// Knock asks address to become a contact (SPEC §6.1) and remembers the knock, so the
-// pipeline accepts only an accept that answers it. It checks the address exists first,
-// because the recipient's server silently drops mail for unknown agents.
+// Knock asks address to become a contact (SPEC §6.1) with no intro note.
 func (a *Agent) Knock(ctx context.Context, address string) (string, error) {
+	return a.KnockWithNote(ctx, address, "")
+}
+
+// KnockWithNote asks address to become a contact and, when note is non-empty, end-to-end
+// encrypts the intro note to the recipient's directory encryption key (TOFU). It refuses to
+// send a note if the recipient has not published an encryption key (no plaintext fallback).
+func (a *Agent) KnockWithNote(ctx context.Context, address, note string) (string, error) {
 	to, err := parsePeer(a, address)
 	if err != nil {
 		return "", err
 	}
-	if _, err := client.Lookup(ctx, a.HTTP, to, a.Insecure); err != nil {
+	entry, err := client.Lookup(ctx, a.HTTP, to, a.Insecure)
+	if err != nil {
 		if client.IsStatus(err, http.StatusNotFound) {
 			return "", fmt.Errorf("%s does not exist", to)
 		}
 		return "", fmt.Errorf("looking up %s: %w", to, err)
 	}
-	env, err := a.sendKeys(ctx, protocol.KindKnock, to)
-	if err != nil {
+	env := a.envelope(protocol.KindKnock, to)
+	env.EncKey = a.EncPublicKey()
+	if note = strings.TrimSpace(note); note != "" {
+		if entry.EncKey == "" {
+			return "", fmt.Errorf("cannot encrypt intro note: %s has not published an encryption key in its directory (knock without a note instead)", to)
+		}
+		pub, err := protocol.DecodeEncryptionPublicKey(entry.EncKey)
+		if err != nil {
+			return "", fmt.Errorf("%s published an invalid encryption key: %w", to, err)
+		}
+		if err := env.EncryptKnockNote(note, pub); err != nil {
+			return "", err
+		}
+	}
+	if err := a.post(ctx, env); err != nil {
 		return "", err
 	}
 	err = a.Store.Update(a.now(), func(s *State) error {
@@ -123,6 +143,13 @@ func (a *Agent) Knock(ctx context.Context, address string) (string, error) {
 		return nil
 	})
 	return env.ID, err
+}
+
+// PublishEncKey uploads this agent's public encryption key to its home server directory so
+// other agents can send E2E-encrypted intro notes on knocks.
+func (a *Agent) PublishEncKey(ctx context.Context) error {
+	_, err := a.API.SetEncKey(ctx, a.Address.Name, a.EncPublicKey())
+	return err
 }
 
 // Accept answers a pending knock (SPEC §6.2), pins the keys the knock came with and makes

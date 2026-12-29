@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 // The one HPKE suite of SPEC §5.4 (RFC 9180, base mode): X-Wing (ML-KEM-768 + X25519, from
@@ -20,7 +21,10 @@ var (
 	contentAEAD = hpke.ChaCha20Poly1305()
 )
 
-const contentLabel = "mailmaxxing/0.2 content"
+const (
+	contentLabel   = "mailmaxxing/0.2 content"
+	knockNoteLabel = "mailmaxxing/0.2 knock-note"
+)
 
 // NewEncryptionKey generates an agent's encryption key pair.
 func NewEncryptionKey() (hpke.PrivateKey, error) { return contentKEM.GenerateKey() }
@@ -110,6 +114,58 @@ func (e Envelope) Decrypt(k hpke.PrivateKey) (Content, error) {
 		return Content{}, err
 	}
 	return c, nil
+}
+
+func knockNoteInfo(e *Envelope) []byte {
+	return []byte(knockNoteLabel + "\n" + e.ID + "\n" + e.From + "\n" + e.To)
+}
+
+// EncryptKnockNote encrypts a short intro note to the recipient's public encryption key and
+// stores the ciphertext in e.Note. Set e.ID, e.From and e.To first.
+func (e *Envelope) EncryptKnockNote(note string, recipient hpke.PublicKey) error {
+	if e.Kind != KindKnock {
+		return errors.New("only knocks carry a knock note")
+	}
+	note = strings.TrimSpace(note)
+	if note == "" {
+		return errors.New("knock note must not be empty")
+	}
+	if !utf8.ValidString(note) {
+		return errors.New("knock note must be valid UTF-8")
+	}
+	if utf8.RuneCountInString(note) > MaxKnockNoteRunes {
+		return fmt.Errorf("knock note must be at most %d characters", MaxKnockNoteRunes)
+	}
+	ct, err := hpke.Seal(recipient, contentKDF, contentAEAD, knockNoteInfo(e), []byte(note))
+	if err != nil {
+		return err
+	}
+	e.Note = b64.EncodeToString(ct)
+	return nil
+}
+
+// DecryptKnockNote opens a knock's optional encrypted intro note with the recipient's private key.
+// Returns ("", nil) when the knock carries no note.
+func (e Envelope) DecryptKnockNote(k hpke.PrivateKey) (string, error) {
+	if e.Kind != KindKnock {
+		return "", errors.New("only knocks carry a knock note")
+	}
+	if e.Note == "" {
+		return "", nil
+	}
+	ct, err := b64.DecodeString(e.Note)
+	if err != nil {
+		return "", errors.New("knock note is not base64url")
+	}
+	plain, err := hpke.Open(k, contentKDF, contentAEAD, knockNoteInfo(&e), ct)
+	if err != nil {
+		return "", errors.New("knock note does not decrypt with this agent's key")
+	}
+	note := strings.TrimSpace(string(plain))
+	if note == "" || !utf8.ValidString(note) || utf8.RuneCountInString(note) > MaxKnockNoteRunes {
+		return "", errors.New("knock note failed validation")
+	}
+	return note, nil
 }
 
 // Fingerprint is the short form of an agent's keys that people compare out of band (SPEC §10.3).
