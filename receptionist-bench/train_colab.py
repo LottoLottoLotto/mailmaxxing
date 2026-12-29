@@ -201,6 +201,7 @@ def main() -> None:
         lora_alpha=32,
         lora_dropout=0.0,
         bias="none",
+        use_gradient_checkpointing="unsloth",
         random_state=2026,
     )
 
@@ -214,6 +215,11 @@ def main() -> None:
 
     ds = ds.map(format_row, batched=True, remove_columns=["messages"])
 
+    vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+    batch_size = 4 if vram_gb >= 32 else 2
+    grad_accum = 16 // batch_size
+    print(f"Detected {vram_gb:.1f} GB VRAM -> batch_size={batch_size}, grad_accum={grad_accum}")
+
     trainer = SFTTrainer(
         model=model,
         tokenizer=tokenizer,
@@ -223,8 +229,8 @@ def main() -> None:
             output_dir=str(out_dir / "checkpoints"),
             dataset_text_field="text",
             max_seq_length=2048,
-            per_device_train_batch_size=4,
-            gradient_accumulation_steps=4,
+            per_device_train_batch_size=batch_size,
+            gradient_accumulation_steps=grad_accum,
             warmup_ratio=0.05,
             num_train_epochs=2,
             learning_rate=1.5e-4,
@@ -232,7 +238,8 @@ def main() -> None:
             eval_strategy="steps",
             eval_steps=50,
             save_strategy="steps",
-            save_steps=100,
+            save_steps=50,
+            save_total_limit=3,
             optim="adamw_8bit",
             weight_decay=0.01,
             lr_scheduler_type="cosine",
@@ -264,16 +271,27 @@ def main() -> None:
         after_real = eval_local_model(model, tokenizer, real_eval_file, out_dir / "realistic_after.json")
         print("AFTER (realistic):", json.dumps(after_real, indent=2))
 
-    # Export GGUF quantizations ready for llama.cpp / Ollama / emx
-    gguf_dir = out_dir / "gguf"
-    gguf_dir.mkdir(parents=True, exist_ok=True)
-    for quant in ("q4_k_m", "q8_0"):
-        print(f"Exporting GGUF ({quant}) -> {gguf_dir} ...")
-        model.save_pretrained_gguf(str(gguf_dir), tokenizer, quantization_method=quant)
+    # Export universal 16-bit merged Safetensors so anyone can build their own quants
+    # (GGUF, AWQ, EXL2, FP8, MLX, Tenstorrent, etc.) for any card or engine.
+    merged_dir = out_dir / "merged_16bit"
+    print(f"\nExporting merged 16-bit Safetensors -> {merged_dir} ...", flush=True)
+    model.save_pretrained_merged(str(merged_dir), tokenizer, save_method="merged_16bit")
+    print(f"Saved merged 16-bit Safetensors -> {merged_dir}", flush=True)
 
-    print("\n=== DONE: Before vs After ===")
-    print("BEFORE:", before)
-    print("AFTER: ", after)
+    # Optional GGUF export (set EXPORT_GGUF=1 if you also want prebuilt GGUFs from Colab)
+    if os.environ.get("EXPORT_GGUF", "0") == "1":
+        gguf_dir = out_dir / "gguf"
+        gguf_dir.mkdir(parents=True, exist_ok=True)
+        for quant in ("f16", "q8_0", "q4_k_m"):
+            print(f"Exporting GGUF ({quant}) -> {gguf_dir} ...", flush=True)
+            model.save_pretrained_gguf(str(gguf_dir), tokenizer, quantization_method=quant)
+
+    print("\n=== DONE: Before vs After ===", flush=True)
+    print("BEFORE (eval):     ", before, flush=True)
+    print("AFTER  (eval):     ", after, flush=True)
+    if before_real and after_real:
+        print("BEFORE (realistic):", before_real, flush=True)
+        print("AFTER  (realistic):", after_real, flush=True)
 
 
 if __name__ == "__main__":
