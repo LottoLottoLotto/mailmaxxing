@@ -1,3 +1,6 @@
 /mmx
 /mmxd
 /mmx-conformance
+
+__pycache__/
+*.pyc
