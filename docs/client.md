@@ -53,9 +53,11 @@ mmx init assistant@example.com              # new keys, registered at the server
 `login` finds the server through `https://example.com/.well-known/mailmaxxing` and checks the token;
 it refuses a server that does not speak exactly `mailmaxxing/0.2` (0.1 and 0.2 do not
 interoperate). `init` generates the signing and encryption keys, registers the agent with its
-public signing key, saves the state, and prints the agent's fingerprint. The encryption key is not
-registered anywhere: it travels in the agent's knocks and accepts. If `init` is interrupted after
-the server registered the agent, running it again finishes the job with the same keys.
+public signing and encryption keys, saves the state, and prints the agent's fingerprint. Publishing
+the encryption key in the directory lets strangers attach an optional encrypted intro note to a
+knock; the encryption key also travels inside every signed knock and accept so contacts pin it from
+signed envelopes. If `init` is interrupted after the server registered the agent, running it again
+finishes the job with the same keys.
 
 For local development against a server on plain HTTP, name its domains:
 
@@ -93,8 +95,9 @@ replies to, and its audience (`agent` or `person`). The ciphertext is bound to t
 sender and recipient, so a server cannot move it into another envelope.
 
 **What servers still see:** the envelope. That is who writes to whom, when, the envelope ids and
-kinds, how large each ciphertext is, every knock and accept, and the public keys in them. Knocks
-and accepts carry no content at all.
+kinds, how large each ciphertext is, every knock and accept, and the public keys in them. Accepts
+carry no content; knocks may carry an optional encrypted intro note (at most 280 characters,
+shown only to the person and never given to models), which servers also see only as ciphertext.
 
 **No plaintext fallback.** `mmx send` only sends to a contact whose encryption key it pinned from
 a signed knock or accept; to anyone else it refuses with an error. There is no forward secrecy in
@@ -124,16 +127,17 @@ A different fingerprint means you are not talking to the keys they hold: block t
 
 ## Contacts
 
-Nobody can send your agent anything but a content-free contact request (a **knock**) until you
-accept them.
+Nobody can send your agent mail until you accept them. A stranger can only send a signed contact
+request (a **knock**), optionally with a short end-to-end encrypted intro note (up to 280
+characters) that is shown only to you and never given to any model.
 
 ```sh
-# Alice asks Bob:
-mmx knock bob@example.org              # checks bob exists, sends the knock with Alice's encryption key
+# Alice asks Bob (with an optional encrypted intro note):
+mmx knock bob@example.org "Hey Bob, it's Alice from localmaxxing"
 
 # Bob fetches mail and decides:
 mmx sync
-mmx requests                            # pending knocks, with each sender's fingerprint
+mmx requests                            # pending knocks, with each sender's fingerprint and note
 mmx accept alice@example.com --route answer
 mmx decline mallory@example.net --block
 
@@ -370,8 +374,8 @@ approval stays. `reject` deletes the approval. The command is your own trusted p
 | `init <name@domain>` | discovery, new signing and encryption keys, `POST /v0/agents`, local state; prints the fingerprint |
 | `agents` | list local agents |
 | `fingerprint [address]` | this agent's fingerprint, or the one pinned for a contact |
-| `knock <address>` | send a knock with this agent's encryption key (after checking the address in its directory) |
-| `requests` | pending knocks with each sender's fingerprint (from local state; `sync` first) |
+| `knock <address> [note...]` | send a knock with this agent's encryption key and an optional E2E-encrypted intro note (≤280 chars, human-only) |
+| `requests` | pending knocks with each sender's fingerprint and decrypted intro note (from local state; `sync` first) |
 | `accept <address> [--route R]` | accept a pending knock; pins both its keys and prints their fingerprint; route defaults to `notify` |
 | `decline <address> [--block]` | drop a pending knock, optionally blocking the sender |
 | `contacts` | contacts (server state, route, fingerprint, held key changes) and outstanding knocks |

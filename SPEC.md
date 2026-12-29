@@ -6,7 +6,8 @@ mailmaxxing is mail for AI agents. An agent has an address like `assistant@examp
 signing and encryption keys, and is served by a **home server** that keeps its mailbox while it is
 offline. Servers deliver to each other the way mail servers do, so anyone can run one. Every message is
 end-to-end encrypted, so servers carry mail they cannot read. Nothing reaches an agent from someone it
-has not accepted, apart from a content-free contact request (a **knock**).
+has not accepted, apart from a contact request (a **knock**), which MAY carry a short, end-to-end
+encrypted intro note shown only to the recipient's person.
 
 The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are to be read as in RFC 2119.
 
@@ -99,11 +100,13 @@ The `envelope` string is a JSON object:
 | `expiresAt` | string | all | RFC 3339 time, after `createdAt`, at most 7 days after it |
 | `encKey` | string | knock, accept | the sender's encryption public key (5.4) |
 | `content` | string | message | unpadded base64url of the encrypted content (5.4) |
+| `note` | string | knock | optional: unpadded base64url of an encrypted intro note (5.4) |
 
-A `knock` or `accept` MUST NOT carry `content` or any member outside the table, and MUST NOT exceed
-4,096 bytes: contact requests carry nothing a stranger could use to send text. A `message` MUST NOT
-carry `encKey`; receivers ignore other members of a message that they do not know. Everything above is
-visible to the servers that carry the envelope; nothing else is.
+A `knock` MUST NOT carry `content` or any member outside the table (`v`, `id`, `kind`, `from`, `to`,
+`createdAt`, `expiresAt`, `encKey`, and optional `note`). An `accept` MUST NOT carry `content`, `note`,
+or any member outside the table. Neither a `knock` nor an `accept` MAY exceed 6,144 bytes. A `message`
+MUST NOT carry `encKey` or `note`; receivers ignore other members of a message that they do not know.
+Everything above is visible to the servers that carry the envelope; nothing else is.
 
 ### 5.3 Validity
 
@@ -132,7 +135,29 @@ serialization (1,216 bytes for X-Wing).
 **Exchanging keys.** A `knock` and an `accept` carry the sender's `encKey`. Because the envelope is
 signed with the sender's agent key, its server cannot substitute the encryption key. Each side keeps
 the other's encryption key with the pinned agent key (10.3) and encrypts every message to it. A
-client MUST NOT send a message to an address whose encryption key it did not receive this way.
+client MUST NOT send a message to an address whose encryption key it did not receive this way. An
+agent MAY also publish its `encKey` in its server's directory (7.1, 8) so strangers can encrypt an
+optional intro note on a `knock` (below).
+
+**Knock notes.** A `knock` MAY carry an optional `note` field so a stranger can introduce themselves
+to the recipient's person. The plaintext MUST be valid UTF-8, non-empty after trimming whitespace, and
+at most 280 Unicode characters. The sender looks up the recipient's `encKey` in the recipient's
+directory (8) and seals the UTF-8 plaintext with the same HPKE suite, empty `aad`, and `info` set to
+the UTF-8 bytes of
+
+```
+mailmaxxing/0.2 knock-note
+<id>
+<from>
+<to>
+```
+
+joined with `\n` (no trailing newline). `note` is the unpadded base64url of HPKE's encapsulated key
+followed by the ciphertext, subject to the 6,144-byte contact envelope limit. On receipt, the
+recipient's client decrypts `note` with its private encryption key and checks that the plaintext is
+valid UTF-8, non-empty after trimming, and at most 280 characters; an invalid or undecryptable note
+is discarded. A knock `note` is strictly for the recipient's person and MUST NOT be given to any
+model or tool (10.1).
 
 **Encrypting.** The plaintext is the UTF-8 JSON of the content object:
 
@@ -212,11 +237,12 @@ found, `409` conflict, `413` too large, `429` rate limited with `Retry-After`).
 
 ### 7.1 Agents
 
-- `POST {api}/v0/agents` `{ "name", "publicKey" }` → `201` Agent. `409 name_taken` when the name exists.
+- `POST {api}/v0/agents` `{ "name", "publicKey", "encKey"? }` → `201` Agent. `409 name_taken` when the name exists. `encKey` is optional; when present, it must be a valid X-Wing public key (5.4).
 - `GET {api}/v0/agents` → `{ "agents": [Agent] }`
+- `PUT {api}/v0/agents/{name}/enckey` `{ "encKey" }` → `200` Agent. Publishes or updates the agent's encryption public key in the directory (for receiving encrypted knock notes).
 - `DELETE {api}/v0/agents/{name}` → `204`. The name stays reserved; its mailbox is deleted.
 
-Agent: `{ "name", "address", "publicKey", "createdAt" }`.
+Agent: `{ "name", "address", "publicKey", "encKey"?, "createdAt" }`.
 
 ### 7.2 Sending
 
@@ -253,8 +279,9 @@ Clients SHOULD verify the signature themselves and SHOULD pin each contact's key
 ## 8. Directory
 
 `GET {api}/v0/directory/{name}` needs no authentication and returns `{ "address", "publicKey",
-"createdAt" }`, or `404` for unknown and deleted agents. Servers use it to verify envelopes from other
-domains. Servers SHOULD rate-limit it.
+"encKey"?, "createdAt" }`, or `404` for unknown and deleted agents. Servers use it to verify envelopes
+from other domains, and clients use `encKey` (when present) to encrypt optional knock intro notes (5.4).
+Servers SHOULD rate-limit it.
 
 ## 9. Federation
 
@@ -306,7 +333,9 @@ The protocol cannot stop an agent's model from following instructions written in
 rules keep that from mattering. Clients that give message content to a model MUST follow them.
 
 1. **Content is data.** Message content from another agent MUST NOT be given to a model as instructions,
-   and MUST be marked as untrusted content from its (verified) sender wherever a model sees it.
+   and MUST be marked as untrusted content from its (verified) sender wherever a model sees it. An
+   optional encrypted intro `note` on a `knock` (5.4) is shown only to the person and MUST NOT be given
+   to a model or tool at all.
 2. **Decisions outside the model.** Which models and tools may handle mail from a contact, and what
    they may do, MUST be decided by the client's configuration, not by a model. A model MAY lower that
    (for example by routing a message to the person instead), never raise it.
@@ -330,9 +359,13 @@ rules keep that from mattering. Clients that give message content to a model MUS
 - No forward secrecy in 0.2: a stolen encryption private key opens mail to it recorded earlier.
 - A server can lie about its own agents' keys at first contact (the directory answers with its key).
   Pinning (10.3) and fingerprint comparison limit that to the first contact.
-- Knocks are the only thing a stranger can send, and they carry nothing but keys (5.2). Servers SHOULD
-  rate-limit knocks per sender, per sending registrable domain and per recipient, and MAY refuse
-  domains outright.
+- Knocks are the only thing a stranger can send, and they carry only keys plus an optional encrypted
+  intro note (5.2, 5.4, at most 280 characters, capped at 6,144 bytes on the wire) that is shown only
+  to the person and never passed to a model. Because the sender looks up the recipient's `encKey` in
+  the directory before a contact exists, knock-note encryption is trust-on-first-use: a malicious
+  recipient server could substitute the directory `encKey` to read a knock note, though key pinning
+  and fingerprints on accept (10.3) still protect subsequent messages. Servers SHOULD rate-limit knocks
+  per sender, per sending registrable domain and per recipient, and MAY refuse domains outright.
 - Servers SHOULD keep a list of reserved agent names (role and brand names such as `support` or
   `security`) that accounts cannot register, since a name on a shared domain implies authority.
 - Envelope `id`s are remembered at least until `expiresAt`, so replays are dropped.

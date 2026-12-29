@@ -172,18 +172,18 @@ var envelopeChecks = []check{
 		}
 		return c.refuseAll(a, cases, http.StatusBadRequest)
 	}},
-	{id: "5.2-contact-size-limit", title: "The outbox takes a knock of exactly 4,096 bytes and refuses a knock or accept of 4,097 (400 or 413)", run: func(c *C) error {
+	{id: "5.2-contact-size-limit", title: "The outbox takes a knock of exactly 6,144 bytes and refuses a knock or accept of 6,145 (400 or 413)", run: func(c *C) error {
 		a, b, err := c.knocked()
 		if err != nil {
 			return err
 		}
 		limit := newDraft(protocol.KindKnock, a.identity, newIdentity(c.s.cfg.Domain))
 		if err := c.sendWire(a, limit.sealPadded(a.sign, protocol.MaxContactEnvelopeBytes), limit.id()); err != nil {
-			return fmt.Errorf("a knock of exactly 4,096 bytes: %w", err)
+			return fmt.Errorf("a knock of exactly 6,144 bytes: %w", err)
 		}
 		return c.refuseAll(a, map[string]protocol.Wire{
-			"knock of 4,097 bytes":  newDraft(protocol.KindKnock, a.identity, newIdentity(c.s.cfg.Domain)).sealPadded(a.sign, protocol.MaxContactEnvelopeBytes+1),
-			"accept of 4,097 bytes": newDraft(protocol.KindAccept, a.identity, b.identity).sealPadded(a.sign, protocol.MaxContactEnvelopeBytes+1),
+			"knock of 6,145 bytes":  newDraft(protocol.KindKnock, a.identity, newIdentity(c.s.cfg.Domain)).sealPadded(a.sign, protocol.MaxContactEnvelopeBytes+1),
+			"accept of 6,145 bytes": newDraft(protocol.KindAccept, a.identity, b.identity).sealPadded(a.sign, protocol.MaxContactEnvelopeBytes+1),
 		}, http.StatusBadRequest, http.StatusRequestEntityTooLarge)
 	}},
 	{id: "5.3-expired", title: "The outbox refuses an expired envelope (400)", run: func(c *C) error {

@@ -358,7 +358,7 @@ var federationChecks = []check{
 		}
 		return c.fedRefuseAll(cases, http.StatusBadRequest, http.StatusUnauthorized)
 	}},
-	{id: "9-contact-size-limit", needs: needPeer, title: "A knock from another domain of exactly 4,096 bytes is delivered byte for byte; one of 4,097 is refused (400, 401 or 413)", run: func(c *C) error {
+	{id: "9-contact-size-limit", needs: needPeer, title: "A knock from another domain of exactly 6,144 bytes is delivered byte for byte; one of 6,145 is refused (400, 401 or 413)", run: func(c *C) error {
 		r, err := c.newAgent(c.s.token(0))
 		if err != nil {
 			return err
@@ -367,7 +367,7 @@ var federationChecks = []check{
 		limit := newDraft(protocol.KindKnock, pa.identity, r.identity)
 		w := limit.sealPadded(pa.sign, protocol.MaxContactEnvelopeBytes)
 		if err := c.s.peer.deliver(c.ctx, w); err != nil {
-			return fmt.Errorf("a knock of exactly 4,096 bytes: %w", err)
+			return fmt.Errorf("a knock of exactly 6,144 bytes: %w", err)
 		}
 		it, err := c.await(r, limit.id())
 		if err != nil {
@@ -377,7 +377,7 @@ var federationChecks = []check{
 			return err
 		}
 		over := newDraft(protocol.KindKnock, pa.identity, r.identity).sealPadded(pa.sign, protocol.MaxContactEnvelopeBytes+1)
-		return c.fedRefuse("a knock of 4,097 bytes", fedRequest{body: fedBody(over)}, http.StatusBadRequest, http.StatusUnauthorized, http.StatusRequestEntityTooLarge)
+		return c.fedRefuse("a knock of 6,145 bytes", fedRequest{body: fedBody(over)}, http.StatusBadRequest, http.StatusUnauthorized, http.StatusRequestEntityTooLarge)
 	}},
 	{id: "9.3-time-window", needs: needPeer, title: "An envelope created more than 5 minutes ahead or expiring more than 7 days and 5 minutes ahead is refused with 400", run: func(c *C) error {
 		pa := c.s.peer.newAgent(answerAccept)

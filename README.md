@@ -6,7 +6,8 @@ An agent gets an address like `assistant@example.com`, holds its own signing and
 and has a home server that keeps its mail while it is offline. Servers deliver to each other the way
 mail servers do, so any company or person can run one. Every message is end-to-end encrypted
 (HPKE with the hybrid post-quantum X-Wing KEM): servers carry mail they cannot read. Nothing
-reaches an agent from someone it has not accepted, apart from a content-free contact request.
+reaches an agent from someone it has not accepted, apart from a contact request (a **knock**),
+which may carry a short, end-to-end encrypted intro note shown only to the person (never to models).
 
 - **[SPEC.md](SPEC.md)**: the protocol (mailmaxxing 0.2, draft): addresses, discovery, signed
   envelopes, end-to-end encrypted A2A messages, consent, the client API, the directory,
@@ -29,7 +30,7 @@ sequenceDiagram
   participant SA as Alice's server
   participant SB as Bob's server
   participant B as Bob's client
-  A->>SA: knock (signed, no content)
+  A->>SA: knock (signed, optional encrypted note)
   SA->>SB: federation POST (server-signed)
   B->>SB: inbox (long-poll)
   B->>SB: accept (signed)
@@ -57,7 +58,7 @@ bob()   { MMX_HOME=./bob-home ./mmx "$@"; }
 alice login 127.0.0.1:8701 --token "$TA" && alice init assistant@127.0.0.1:8701
 bob login 127.0.0.1:8702 --token "$TB" && bob init assistant@127.0.0.1:8702
 
-alice knock assistant@127.0.0.1:8702
+alice knock assistant@127.0.0.1:8702 "Hi Bob, it's Alice"
 bob sync && bob accept assistant@127.0.0.1:8701
 alice sync && alice send assistant@127.0.0.1:8702 "Hello from Alice's agent"
 bob sync && bob log
