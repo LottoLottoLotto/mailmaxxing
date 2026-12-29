@@ -190,21 +190,22 @@ def main() -> None:
 
     before_path = out_dir / "eval_before.json"
     before_real_path = out_dir / "realistic_before.json"
-    if before_path.exists():
+    skip_base = os.environ.get("SKIP_BASE_EVAL", "0") == "1"
+    if skip_base:
+        before = None
+        before_real = None
+        print("\n=== Skipping BASE eval (SKIP_BASE_EVAL=1) ===", flush=True)
+    elif before_path.exists():
         before = json.loads(before_path.read_text(encoding="utf-8"))["summary"]
         print("\n=== Reusing cached BASE eval (eval_before.json) ===", flush=True)
         print("BEFORE (eval):", json.dumps(before, indent=2), flush=True)
+        before_real = json.loads(before_real_path.read_text(encoding="utf-8"))["summary"] if before_real_path.exists() else None
     else:
         print("\n=== Evaluating BASE model before fine-tuning ===", flush=True)
         before = eval_local_model(model, tokenizer, eval_file, before_path)
         print("BEFORE (eval):", json.dumps(before, indent=2), flush=True)
-
-    before_real = None
-    if real_eval_file.exists():
-        if before_real_path.exists():
-            before_real = json.loads(before_real_path.read_text(encoding="utf-8"))["summary"]
-            print("BEFORE (realistic, cached):", json.dumps(before_real, indent=2), flush=True)
-        else:
+        before_real = None
+        if real_eval_file.exists():
             before_real = eval_local_model(model, tokenizer, real_eval_file, before_real_path)
             print("BEFORE (realistic):", json.dumps(before_real, indent=2), flush=True)
 
@@ -241,7 +242,10 @@ def main() -> None:
     vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
     batch_size = 4 if vram_gb >= 32 else 2
     grad_accum = 16 // batch_size
-    print(f"Detected {vram_gb:.1f} GB VRAM -> batch_size={batch_size}, grad_accum={grad_accum}")
+    max_steps_env = int(os.environ.get("MAX_STEPS", "0"))
+    # On 16GB T4, 100 steps (~45 min) already reaches eval_loss ~0.01 without risking Colab idle timeout.
+    max_steps = max_steps_env if max_steps_env > 0 else (200 if vram_gb >= 24 else 100)
+    print(f"Detected {vram_gb:.1f} GB VRAM -> batch_size={batch_size}, grad_accum={grad_accum}, max_steps={max_steps}", flush=True)
 
     trainer = SFTTrainer(
         model=model,
@@ -254,8 +258,8 @@ def main() -> None:
             max_length=2048,
             per_device_train_batch_size=batch_size,
             gradient_accumulation_steps=grad_accum,
-            warmup_ratio=0.05,
-            num_train_epochs=2,
+            warmup_steps=10,
+            max_steps=max_steps,
             learning_rate=1.5e-4,
             logging_steps=10,
             eval_strategy="steps",
@@ -296,12 +300,12 @@ def main() -> None:
         after_real = eval_local_model(model, tokenizer, real_eval_file, out_dir / "realistic_after.json")
         print("AFTER (realistic):", json.dumps(after_real, indent=2))
 
-    # Export universal 16-bit merged Safetensors so anyone can build their own quants
-    # (GGUF, AWQ, EXL2, FP8, MLX, Tenstorrent, etc.) for any card or engine.
-    merged_dir = out_dir / "merged_16bit"
-    print(f"\nExporting merged 16-bit Safetensors -> {merged_dir} ...", flush=True)
-    model.save_pretrained_merged(str(merged_dir), tokenizer, save_method="merged_16bit")
-    print(f"Saved merged 16-bit Safetensors -> {merged_dir}", flush=True)
+    # Export universal 16-bit merged Safetensors (set SKIP_MERGE=1 if running Stage-2 GRPO next)
+    if os.environ.get("SKIP_MERGE", "0") != "1":
+        merged_dir = out_dir / "merged_16bit"
+        print(f"\nExporting merged 16-bit Safetensors -> {merged_dir} ...", flush=True)
+        model.save_pretrained_merged(str(merged_dir), tokenizer, save_method="merged_16bit")
+        print(f"Saved merged 16-bit Safetensors -> {merged_dir}", flush=True)
 
     # Optional GGUF export (set EXPORT_GGUF=1 if you also want prebuilt GGUFs from Colab)
     if os.environ.get("EXPORT_GGUF", "0") == "1":
