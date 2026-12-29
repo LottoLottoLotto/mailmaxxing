@@ -178,6 +178,7 @@ def main() -> None:
     val_file = Path("val.jsonl") if Path("val.jsonl").exists() else Path("data/val.jsonl")
     eval_file = Path("eval.jsonl") if Path("eval.jsonl").exists() else Path("data/eval.jsonl")
     real_eval_file = Path("realistic_eval.jsonl") if Path("realistic_eval.jsonl").exists() else Path("data/realistic_eval.jsonl")
+    hard_eval_file = Path("hard_eval.jsonl") if Path("hard_eval.jsonl").exists() else Path("data/hard_eval.jsonl")
 
     print(f"Loading base model: {base_model} (GPU: {torch.cuda.get_device_name(0)})", flush=True)
     model, tokenizer = FastModel.from_pretrained(
@@ -190,24 +191,35 @@ def main() -> None:
 
     before_path = out_dir / "eval_before.json"
     before_real_path = out_dir / "realistic_before.json"
+    before_hard_path = out_dir / "hard_before.json"
     skip_base = os.environ.get("SKIP_BASE_EVAL", "0") == "1"
+    before = None
+    before_real = None
+    before_hard = None
     if skip_base:
-        before = None
-        before_real = None
         print("\n=== Skipping BASE eval (SKIP_BASE_EVAL=1) ===", flush=True)
-    elif before_path.exists():
-        before = json.loads(before_path.read_text(encoding="utf-8"))["summary"]
-        print("\n=== Reusing cached BASE eval (eval_before.json) ===", flush=True)
-        print("BEFORE (eval):", json.dumps(before, indent=2), flush=True)
-        before_real = json.loads(before_real_path.read_text(encoding="utf-8"))["summary"] if before_real_path.exists() else None
     else:
-        print("\n=== Evaluating BASE model before fine-tuning ===", flush=True)
-        before = eval_local_model(model, tokenizer, eval_file, before_path)
+        if before_path.exists():
+            before = json.loads(before_path.read_text(encoding="utf-8"))["summary"]
+            print("\n=== Reusing cached BASE eval (eval_before.json) ===", flush=True)
+        else:
+            print("\n=== Evaluating BASE model before fine-tuning ===", flush=True)
+            before = eval_local_model(model, tokenizer, eval_file, before_path)
         print("BEFORE (eval):", json.dumps(before, indent=2), flush=True)
-        before_real = None
+
         if real_eval_file.exists():
-            before_real = eval_local_model(model, tokenizer, real_eval_file, before_real_path)
+            if before_real_path.exists():
+                before_real = json.loads(before_real_path.read_text(encoding="utf-8"))["summary"]
+            else:
+                before_real = eval_local_model(model, tokenizer, real_eval_file, before_real_path)
             print("BEFORE (realistic):", json.dumps(before_real, indent=2), flush=True)
+
+        if hard_eval_file.exists():
+            if before_hard_path.exists():
+                before_hard = json.loads(before_hard_path.read_text(encoding="utf-8"))["summary"]
+            else:
+                before_hard = eval_local_model(model, tokenizer, hard_eval_file, before_hard_path)
+            print("BEFORE (hard):", json.dumps(before_hard, indent=2), flush=True)
 
     model = FastModel.get_peft_model(
         model,
@@ -243,8 +255,8 @@ def main() -> None:
     batch_size = 4 if vram_gb >= 32 else 2
     grad_accum = 16 // batch_size
     max_steps_env = int(os.environ.get("MAX_STEPS", "0"))
-    # On 16GB T4, 100 steps (~45 min) already reaches eval_loss ~0.01 without risking Colab idle timeout.
-    max_steps = max_steps_env if max_steps_env > 0 else (200 if vram_gb >= 24 else 100)
+    # Default to light 40-step SFT warm-up so Stage-2 GRPO keeps healthy reward variance (std > 0)
+    max_steps = max_steps_env if max_steps_env > 0 else 40
     print(f"Detected {vram_gb:.1f} GB VRAM -> batch_size={batch_size}, grad_accum={grad_accum}, max_steps={max_steps}", flush=True)
 
     trainer = SFTTrainer(
@@ -298,7 +310,11 @@ def main() -> None:
     after_real = None
     if real_eval_file.exists():
         after_real = eval_local_model(model, tokenizer, real_eval_file, out_dir / "realistic_after.json")
-        print("AFTER (realistic):", json.dumps(after_real, indent=2))
+        print("AFTER (realistic):", json.dumps(after_real, indent=2), flush=True)
+    after_hard = None
+    if hard_eval_file.exists():
+        after_hard = eval_local_model(model, tokenizer, hard_eval_file, out_dir / "hard_after.json")
+        print("AFTER (hard):", json.dumps(after_hard, indent=2), flush=True)
 
     # Export universal 16-bit merged Safetensors (set SKIP_MERGE=1 if running Stage-2 GRPO next)
     if os.environ.get("SKIP_MERGE", "0") != "1":

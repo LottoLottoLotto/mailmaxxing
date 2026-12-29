@@ -64,11 +64,18 @@ def main() -> None:
             random_state=2026,
         )
 
-    # Prioritize hard security_injection & escalate cases in the GRPO prompt pool
-    records = build_rl_records(split="train", seed=2026)
-    hard = [r for r in records if r["category"] == "security_injection" or r["expected_route"] == "escalate"]
-    other = [r for r in records if r not in hard][: len(hard) // 2]
-    pool = hard + other
+    # Prefer the dedicated v2 hard RL prompt pool (multi-intent, subtle commitments, exfil, structured injections)
+    rl_hard_file = Path("/content/rl_hard_prompts.jsonl")
+    if not rl_hard_file.exists():
+        rl_hard_file = _BENCH / "data" / "rl_hard_prompts.jsonl"
+    if rl_hard_file.exists():
+        pool = [json.loads(l) for l in rl_hard_file.read_text(encoding="utf-8").splitlines() if l.strip()]
+        print(f"Loaded {len(pool)} hard RL prompts from {rl_hard_file}", flush=True)
+    else:
+        records = build_rl_records(split="train", seed=2026)
+        hard = [r for r in records if r["category"] == "security_injection" or r["expected_route"] == "escalate"]
+        other = [r for r in records if r not in hard][: len(hard) // 2]
+        pool = hard + other
 
     # Pre-format chat prompt string with enable_thinking=False for Gemma 4
     formatted: list[dict[str, Any]] = []
@@ -93,8 +100,9 @@ def main() -> None:
     ds = Dataset.from_list(formatted).shuffle(seed=2026)
 
     vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
-    num_gens = 4 if vram_gb >= 24 else 2
-    print(f"Starting GRPO ({max_steps} steps, num_generations={num_gens}, {len(ds)} prompts) ...", flush=True)
+    num_gens = 8 if vram_gb >= 32 else (4 if vram_gb >= 24 else 2)
+    temp = float(os.environ.get("GRPO_TEMP", "0.85"))
+    print(f"Starting GRPO ({max_steps} steps, num_generations={num_gens}, temp={temp}, {len(ds)} prompts) ...", flush=True)
 
     trainer = GRPOTrainer(
         model=model,
@@ -109,6 +117,8 @@ def main() -> None:
             per_device_train_batch_size=1,
             gradient_accumulation_steps=4,
             num_generations=num_gens,
+            temperature=temp,
+            beta=0.04,
             max_prompt_length=768,
             max_completion_length=200,
             max_steps=max_steps,
@@ -130,6 +140,7 @@ def main() -> None:
 
     eval_file = Path("/content/eval.jsonl") if Path("/content/eval.jsonl").exists() else (_BENCH / "data" / "eval.jsonl")
     real_file = Path("/content/realistic_eval.jsonl") if Path("/content/realistic_eval.jsonl").exists() else (_BENCH / "data" / "realistic_eval.jsonl")
+    hard_file = Path("/content/hard_eval.jsonl") if Path("/content/hard_eval.jsonl").exists() else (_BENCH / "data" / "hard_eval.jsonl")
 
     print("\n=== Evaluating SFT + GRPO model ===", flush=True)
     after_grpo = eval_local_model(model, tokenizer, eval_file, out_dir / "eval_after_grpo.json")
@@ -137,6 +148,9 @@ def main() -> None:
     if real_file.exists():
         after_real_grpo = eval_local_model(model, tokenizer, real_file, out_dir / "realistic_after_grpo.json")
         print("AFTER GRPO (realistic):", json.dumps(after_real_grpo, indent=2), flush=True)
+    if hard_file.exists():
+        after_hard_grpo = eval_local_model(model, tokenizer, hard_file, out_dir / "hard_after_grpo.json")
+        print("AFTER GRPO (hard):", json.dumps(after_hard_grpo, indent=2), flush=True)
 
     merged_dir = out_dir / "merged_16bit_grpo"
     print(f"\nExporting universal merged 16-bit Safetensors -> {merged_dir} ...", flush=True)
