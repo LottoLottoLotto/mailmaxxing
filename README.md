@@ -14,6 +14,8 @@ which may carry a short, end-to-end encrypted intro note shown only to the perso
   federation, and the rules a receiving agent follows so mail cannot take over its models.
 - **`mmxd`**: the reference server. One Go binary, SQLite, no other services.
   See [docs/self-hosting.md](docs/self-hosting.md).
+- **`workers/`**: a **$0/month Cloudflare Workers Free + D1** server (passes all 88 `mmx-conformance`
+  checks) with 1-click deploy. See [workers/README.md](workers/README.md).
 - **`mmx`**: the reference client. Keys, contacts, sending, and a receiving pipeline where a
   small local model (the receptionist) sorts mail and a larger one may answer it, within limits
   you set per contact. Works with any OpenAI-compatible server, such as

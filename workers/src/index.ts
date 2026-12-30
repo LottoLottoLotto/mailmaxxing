@@ -1,0 +1,816 @@
+// mailmaxxing/0.2 reference server for Cloudflare Workers Free + D1 (SQLite).
+import {
+  generateEd25519Seed,
+  importEd25519Seed,
+  isValidEd25519PublicKey,
+  isValidXWingPublicKey,
+  randomToken,
+  sha256Hex,
+  type ServerSigningKey,
+} from './crypto'
+import {
+  federationBodyBytes,
+  isIPLiteralDomain,
+  isValidAgentName,
+  MAX_CLIENT_CLOCK_SKEW_MS,
+  MAX_FEDERATION_BODY_BYTES,
+  MAX_FEDERATION_SKEW_MS,
+  MAX_LIFETIME_MS,
+  parseAddress,
+  parseWireEnvelope,
+  PROTOCOL_VERSION,
+  verifyEnvelopeSignature,
+  type ParsedEnvelope,
+  type WireEnvelope,
+} from './envelope'
+import {
+  deliverToRemoteServer,
+  fetchDirectoryKey,
+  fetchDiscovery,
+  isDateHeaderWithinSkew,
+  parseFederationSignatureHeader,
+  parseInsecureDomains,
+  verifyFederationRequest,
+} from './federation'
+
+export interface Env {
+  DB: D1Database
+  MMX_DOMAIN?: string
+  MMX_API_URL?: string
+  MMX_INSECURE_HTTP_DOMAINS?: string
+  // Optional secrets:
+  // MMX_SERVER_KEY: 32-byte raw Ed25519 seed (base64url). Auto-generated and stored in D1 if unset.
+  MMX_SERVER_KEY?: string
+  // MMX_ADMIN_TOKEN: Bearer token for POST /v0/admin/accounts to mint account tokens.
+  MMX_ADMIN_TOKEN?: string
+}
+
+const RESERVED_NAMES = new Set([
+  'support', 'security', 'admin', 'administrator', 'root', 'postmaster', 'abuse', 'billing', 'help',
+  'hostmaster', 'webmaster', 'noreply', 'no-reply', 'mailer-daemon', 'system', 'official', 'staff',
+  'team', 'founder', 'ceo', 'cto', 'ops', 'info', 'contact', 'sales', 'press', 'legal', 'privacy',
+  'status', 'mail', 'amail', 'mmx', 'mmxd', 'localmaxxing', 'mailmaxxing',
+])
+
+const RETRY_DELAYS_MS = [15_000, 60_000, 5 * 60_000, 15 * 60_000, 60 * 60_000]
+
+function jsonResponse(body: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json', ...extraHeaders },
+  })
+}
+
+function errorResponse(status: number, code: string, message: string, extraHeaders?: Record<string, string>): Response {
+  return jsonResponse({ error: { code, message } }, status, extraHeaders)
+}
+
+function isoTime(ms: number): string {
+  return new Date(ms).toISOString()
+}
+
+function resolveDomainAndApi(request: Request, env: Env): { domain: string; api: string } {
+  const reqUrl = new URL(request.url)
+  const domain = (env.MMX_DOMAIN?.trim() || reqUrl.host).toLowerCase()
+  const api = env.MMX_API_URL?.trim()
+    ? env.MMX_API_URL.trim().replace(/\/+$/, '')
+    : `${reqUrl.protocol}//${domain}`
+  return { domain, api }
+}
+
+async function loadOrCreateServerKey(env: Env): Promise<ServerSigningKey> {
+  if (env.MMX_SERVER_KEY?.trim()) {
+    return importEd25519Seed(env.MMX_SERVER_KEY.trim())
+  }
+  const existing = await env.DB.prepare(
+    'SELECT kid, seed_b64url, public_key FROM server_keys ORDER BY created_at DESC LIMIT 1',
+  ).first<{ kid: string; seed_b64url: string; public_key: string }>()
+  if (existing) {
+    return importEd25519Seed(existing.seed_b64url)
+  }
+  const fresh = await generateEd25519Seed()
+  await env.DB.prepare(
+    'INSERT OR IGNORE INTO server_keys (kid, seed_b64url, public_key, created_at) VALUES (?, ?, ?, ?)',
+  ).bind(fresh.kid, fresh.seedB64Url, fresh.publicKey, Date.now()).run()
+  // Re-read in case of concurrent cold-start race.
+  const row = await env.DB.prepare(
+    'SELECT seed_b64url FROM server_keys ORDER BY created_at ASC LIMIT 1',
+  ).first<{ seed_b64url: string }>()
+  return importEd25519Seed(row ? row.seed_b64url : fresh.seedB64Url)
+}
+
+async function authenticateAccount(
+  request: Request,
+  env: Env,
+): Promise<{ name: string; maxAgents: number; sendsPerDay: number } | null> {
+  const auth = request.headers.get('Authorization') ?? ''
+  if (!auth.startsWith('Bearer ')) return null
+  const token = auth.slice(7).trim()
+  if (!token) return null
+  const hash = await sha256Hex(token)
+  const row = await env.DB.prepare(
+    `SELECT a.name, a.max_agents, a.sends_per_day
+     FROM tokens t JOIN accounts a ON a.name = t.account
+     WHERE t.hash = ?`,
+  ).bind(hash).first<{ name: string; max_agents: number; sends_per_day: number }>()
+  if (!row) return null
+  return { name: row.name, maxAgents: row.max_agents, sendsPerDay: row.sends_per_day }
+}
+
+async function readJsonBody(request: Request, maxBytes: number): Promise<{ data?: unknown; raw?: Uint8Array; status?: number; error?: string }> {
+  const buf = new Uint8Array(await request.arrayBuffer())
+  if (buf.length > maxBytes) {
+    return { status: 413, error: `request body exceeds ${maxBytes} bytes` }
+  }
+  try {
+    const text = new TextDecoder().decode(buf)
+    return { data: JSON.parse(text), raw: buf }
+  } catch {
+    return { status: 400, error: 'request body is not valid JSON' }
+  }
+}
+
+function formatAgent(row: { name: string; public_key: string; enc_key?: string | null; created_at: number }, domain: string) {
+  const out: Record<string, unknown> = {
+    name: row.name,
+    address: `${row.name}@${domain}`,
+    publicKey: row.public_key,
+    createdAt: isoTime(row.created_at),
+  }
+  if (row.enc_key) out.encKey = row.enc_key
+  return out
+}
+
+/**
+ * Applies SPEC §6 consent + replay protection for an inbound envelope addressed to `recipientName`
+ * on this server. Returns cleanly whether delivered or silently dropped (SPEC §6.5).
+ */
+async function deliverInbound(
+  env: Env,
+  recipientName: string,
+  wire: WireEnvelope,
+  parsed: ParsedEnvelope,
+  senderKey: string,
+  nowMs: number,
+): Promise<void> {
+  // Replay protection (SPEC §5.3, §9.5): insert into seen_ids; ignore duplicate.
+  const seen = await env.DB.prepare(
+    'INSERT OR IGNORE INTO seen_ids (sender, id, expires_at) VALUES (?, ?, ?)',
+  ).bind(parsed.from, parsed.id, parsed.expiresAtMs).run()
+  if ((seen.meta?.changes ?? 0) === 0) return
+
+  // Verify recipient agent exists and is not deleted.
+  const recipient = await env.DB.prepare(
+    'SELECT name FROM agents WHERE name = ? AND deleted_at IS NULL',
+  ).bind(recipientName).first<{ name: string }>()
+  if (!recipient) return
+
+  // Check recipient's contact state for sender.
+  const contact = await env.DB.prepare(
+    'SELECT state FROM contacts WHERE agent = ? AND address = ?',
+  ).bind(recipientName, parsed.from).first<{ state: string }>()
+
+  if (contact?.state === 'blocked') return
+
+  if (parsed.kind === 'knock') {
+    await env.DB.prepare(
+      'INSERT INTO received_knocks (agent, sender, received_at) VALUES (?, ?, ?) ON CONFLICT(agent, sender) DO UPDATE SET received_at = excluded.received_at',
+    ).bind(recipientName, parsed.from, nowMs).run()
+  } else if (parsed.kind === 'accept') {
+    // SPEC §6.2: deliver accept only if matching knock is outstanding, then clear it.
+    const cleared = await env.DB.prepare(
+      'DELETE FROM outstanding_knocks WHERE agent = ? AND recipient = ?',
+    ).bind(recipientName, parsed.from).run()
+    if ((cleared.meta?.changes ?? 0) === 0) return
+  } else {
+    // SPEC §6.4: deliver message only when recipient has sender allowed.
+    if (contact?.state !== 'allowed') return
+  }
+
+  const itemId = crypto.randomUUID()
+  await env.DB.prepare(
+    `INSERT INTO mailbox (id, agent, envelope_id, kind, envelope, signature, sender, sender_key, received_at, expires_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).bind(
+    itemId,
+    recipientName,
+    parsed.id,
+    parsed.kind,
+    wire.envelope,
+    wire.signature,
+    parsed.from,
+    senderKey,
+    nowMs,
+    parsed.expiresAtMs,
+  ).run()
+}
+
+async function deliverWithQuickRetry(
+  env: Env,
+  domain: string,
+  serverKey: ServerSigningKey,
+  row: { agent: string; id: string; recipient: string; envelope: string; signature: string; attempts: number; expires_at: number },
+  insecureDomains: Set<string>,
+): Promise<void> {
+  const quickDelays = [2_000, 5_000]
+  let attempts = row.attempts
+  for (let i = 0; i <= quickDelays.length; i++) {
+    const nowMs = Date.now()
+    if (nowMs >= row.expires_at) {
+      await env.DB.prepare(
+        "UPDATE outbox SET status = 'failed', last_error = 'envelope expired before delivery', updated_at = ? WHERE agent = ? AND id = ?",
+      ).bind(nowMs, row.agent, row.id).run()
+      return
+    }
+    const toAddr = parseAddress(row.recipient, true)
+    if (!toAddr) return
+    attempts++
+    const res = await deliverToRemoteServer(
+      domain,
+      serverKey,
+      toAddr.domain,
+      { envelope: row.envelope, signature: row.signature },
+      insecureDomains,
+    )
+    if (res.ok) {
+      await env.DB.prepare(
+        "UPDATE outbox SET status = 'delivered', attempts = ?, last_error = '', envelope = '', signature = '', updated_at = ? WHERE agent = ? AND id = ?",
+      ).bind(attempts, nowMs, row.agent, row.id).run()
+      return
+    }
+    if (!res.retryable) {
+      await env.DB.prepare(
+        "UPDATE outbox SET status = 'failed', attempts = ?, last_error = ?, envelope = '', signature = '', updated_at = ? WHERE agent = ? AND id = ?",
+      ).bind(attempts, res.error ?? 'delivery failed', nowMs, row.agent, row.id).run()
+      return
+    }
+    const nextDelay = res.retryAfterMs ?? RETRY_DELAYS_MS[Math.min(attempts - 1, RETRY_DELAYS_MS.length - 1)]
+    await env.DB.prepare(
+      "UPDATE outbox SET status = 'queued', attempts = ?, next_attempt_at = ?, last_error = ?, updated_at = ? WHERE agent = ? AND id = ?",
+    ).bind(attempts, nowMs + nextDelay, res.error ?? 'temporary error', nowMs, row.agent, row.id).run()
+    // Perform quick in-flight retries within waitUntil for transient 5xx; longer backoffs are handled by Cron.
+    if (i < quickDelays.length && (!res.retryAfterMs || res.retryAfterMs <= quickDelays[i])) {
+      await new Promise(r => setTimeout(r, res.retryAfterMs ?? quickDelays[i]))
+      continue
+    }
+    return
+  }
+}
+
+async function processOutboxRow(
+  env: Env,
+  domain: string,
+  serverKey: ServerSigningKey,
+  row: { agent: string; id: string; recipient: string; envelope: string; signature: string; attempts: number; expires_at: number },
+  insecureDomains: Set<string>,
+  nowMs: number,
+): Promise<void> {
+  if (nowMs >= row.expires_at) {
+    await env.DB.prepare(
+      "UPDATE outbox SET status = 'failed', last_error = 'envelope expired before delivery', updated_at = ? WHERE agent = ? AND id = ?",
+    ).bind(nowMs, row.agent, row.id).run()
+    return
+  }
+  const toAddr = parseAddress(row.recipient, true)
+  if (!toAddr) return
+  const attempts = row.attempts + 1
+  const res = await deliverToRemoteServer(
+    domain,
+    serverKey,
+    toAddr.domain,
+    { envelope: row.envelope, signature: row.signature },
+    insecureDomains,
+  )
+  if (res.ok) {
+    await env.DB.prepare(
+      "UPDATE outbox SET status = 'delivered', attempts = ?, last_error = '', envelope = '', signature = '', updated_at = ? WHERE agent = ? AND id = ?",
+    ).bind(attempts, nowMs, row.agent, row.id).run()
+  } else if (res.retryable) {
+    const delay = res.retryAfterMs ?? RETRY_DELAYS_MS[Math.min(attempts - 1, RETRY_DELAYS_MS.length - 1)]
+    await env.DB.prepare(
+      "UPDATE outbox SET status = 'queued', attempts = ?, next_attempt_at = ?, last_error = ?, updated_at = ? WHERE agent = ? AND id = ?",
+    ).bind(attempts, nowMs + delay, res.error ?? 'temporary error', nowMs, row.agent, row.id).run()
+  } else {
+    await env.DB.prepare(
+      "UPDATE outbox SET status = 'failed', attempts = ?, last_error = ?, envelope = '', signature = '', updated_at = ? WHERE agent = ? AND id = ?",
+    ).bind(attempts, res.error ?? 'delivery failed', nowMs, row.agent, row.id).run()
+  }
+}
+
+async function runRetryAndHousekeeping(env: Env, domain: string): Promise<void> {
+  const nowMs = Date.now()
+  const insecureDomains = parseInsecureDomains(env.MMX_INSECURE_HTTP_DOMAINS)
+  const serverKey = await loadOrCreateServerKey(env)
+
+  const due = await env.DB.prepare(
+    "SELECT agent, id, recipient, envelope, signature, attempts, expires_at FROM outbox WHERE status = 'queued' AND next_attempt_at <= ? LIMIT 25",
+  ).bind(nowMs).all<{ agent: string; id: string; recipient: string; envelope: string; signature: string; attempts: number; expires_at: number }>()
+
+  for (const row of due.results ?? []) {
+    await processOutboxRow(env, domain, serverKey, row, insecureDomains, nowMs)
+  }
+
+  // Housekeeping: purge expired mailbox items, replay IDs, and old outbox rows.
+  const weekAgo = nowMs - 7 * 24 * 60 * 60 * 1000
+  const monthAgo = nowMs - 30 * 24 * 60 * 60 * 1000
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM mailbox WHERE expires_at <= ?').bind(nowMs),
+    env.DB.prepare('DELETE FROM seen_ids WHERE expires_at <= ?').bind(nowMs),
+    env.DB.prepare('DELETE FROM received_knocks WHERE received_at <= ?').bind(monthAgo),
+    env.DB.prepare('DELETE FROM outbox WHERE expires_at <= ?').bind(weekAgo),
+  ])
+}
+
+export default {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const url = new URL(request.url)
+    const path = url.pathname
+    const method = request.method
+    const nowMs = Date.now()
+    const { domain, api } = resolveDomainAndApi(request, env)
+    const insecureDomains = parseInsecureDomains(env.MMX_INSECURE_HTTP_DOMAINS)
+
+    // ── Health / Landing ───────────────────────────────────────────────────────
+    if (method === 'GET' && (path === '/' || path === '/healthz')) {
+      return jsonResponse({ ok: true, protocol: PROTOCOL_VERSION, domain, api })
+    }
+
+    // ── §3 Discovery ──────────────────────────────────────────────────────────
+    if (method === 'GET' && path === '/.well-known/mailmaxxing') {
+      const serverKey = await loadOrCreateServerKey(env)
+      return jsonResponse({
+        protocol: PROTOCOL_VERSION,
+        api,
+        serverKeys: [{ kid: serverKey.kid, publicKey: serverKey.publicKey }],
+      }, 200, { 'Cache-Control': 'public, max-age=300' })
+    }
+
+    // ── §8 Public Directory ───────────────────────────────────────────────────
+    const dirMatch = path.match(/^\/v0\/directory\/([^/]+)$/)
+    if (method === 'GET' && dirMatch) {
+      const name = decodeURIComponent(dirMatch[1]).toLowerCase()
+      const row = await env.DB.prepare(
+        'SELECT name, public_key, enc_key, created_at FROM agents WHERE name = ? AND deleted_at IS NULL',
+      ).bind(name).first<{ name: string; public_key: string; enc_key: string; created_at: number }>()
+      if (!row) return errorResponse(404, 'not_found', 'No such agent')
+      const body: Record<string, unknown> = {
+        address: `${row.name}@${domain}`,
+        publicKey: row.public_key,
+        createdAt: isoTime(row.created_at),
+      }
+      if (row.enc_key) body.encKey = row.enc_key
+      return jsonResponse(body)
+    }
+
+    // ── Admin Account Provisioning (optional, gated by MMX_ADMIN_TOKEN secret) ─
+    if (method === 'POST' && path === '/v0/admin/accounts') {
+      if (!env.MMX_ADMIN_TOKEN) {
+        return errorResponse(404, 'not_found', 'Admin API not enabled')
+      }
+      const auth = request.headers.get('Authorization') ?? ''
+      if (auth !== `Bearer ${env.MMX_ADMIN_TOKEN}`) {
+        return errorResponse(401, 'unauthorized', 'Invalid admin token')
+      }
+      const parsedBody = await readJsonBody(request, 16_384)
+      if (!parsedBody.data || typeof parsedBody.data !== 'object') {
+        return errorResponse(parsedBody.status ?? 400, 'invalid_request', parsedBody.error ?? 'Invalid JSON')
+      }
+      const b = parsedBody.data as Record<string, unknown>
+      const name = typeof b.name === 'string' ? b.name.trim().toLowerCase() : ''
+      if (!name || !/^[a-z0-9._-]{1,64}$/.test(name)) {
+        return errorResponse(400, 'invalid_request', 'Invalid account name')
+      }
+      const maxAgents = typeof b.maxAgents === 'number' && b.maxAgents > 0 ? Math.floor(b.maxAgents) : 10
+      const sendsPerDay = typeof b.sendsPerDay === 'number' && b.sendsPerDay > 0 ? Math.floor(b.sendsPerDay) : 500
+      await env.DB.prepare(
+        'INSERT INTO accounts (name, max_agents, sends_per_day, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET max_agents = excluded.max_agents, sends_per_day = excluded.sends_per_day',
+      ).bind(name, maxAgents, sendsPerDay, nowMs).run()
+      const token = randomToken()
+      const hash = await sha256Hex(token)
+      await env.DB.prepare(
+        'INSERT INTO tokens (hash, account, created_at) VALUES (?, ?, ?)',
+      ).bind(hash, name, nowMs).run()
+      return jsonResponse({ account: name, token, domain, api }, 201)
+    }
+
+    // ── §9 Federation Inbox ───────────────────────────────────────────────────
+    if (method === 'POST' && path === '/v0/federation/inbox') {
+      // Step 1: 70,000-byte cap & well-formed body/headers.
+      const rawBuf = new Uint8Array(await request.arrayBuffer())
+      if (rawBuf.length > MAX_FEDERATION_BODY_BYTES) {
+        return errorResponse(413, 'too_large', 'Federation body exceeds 70,000 bytes')
+      }
+      const dateHeader = request.headers.get('Date')
+      const sigHeader = parseFederationSignatureHeader(request.headers.get('Mailmaxxing-Signature'))
+      if (!dateHeader || !Number.isFinite(Date.parse(dateHeader)) || !sigHeader) {
+        return errorResponse(400, 'invalid_request', 'Missing or malformed Date or Mailmaxxing-Signature header')
+      }
+      let wireJson: unknown
+      try {
+        wireJson = JSON.parse(new TextDecoder().decode(rawBuf))
+      } catch {
+        return errorResponse(400, 'invalid_request', 'Malformed JSON body')
+      }
+
+      // Step 2: Check Date skew, resolve sender domain, verify server signature.
+      if (!isDateHeaderWithinSkew(dateHeader, nowMs)) {
+        return errorResponse(401, 'unauthorized', 'Date header outside allowed clock skew')
+      }
+      const blocked = await env.DB.prepare('SELECT domain FROM blocked_domains WHERE domain = ?').bind(sigHeader.domain).first()
+      if (blocked) {
+        return errorResponse(403, 'domain_blocked', 'Sending domain is blocked')
+      }
+      const disc = await fetchDiscovery(sigHeader.domain, insecureDomains)
+      if (!disc.doc) {
+        return errorResponse(disc.temporary ? 503 : 401, disc.temporary ? 'unavailable' : 'unauthorized', 'Could not verify sending server')
+      }
+      const fedSigOk = await verifyFederationRequest(sigHeader, path, domain, dateHeader, rawBuf, disc.doc.serverKeys)
+      if (!fedSigOk) {
+        return errorResponse(401, 'unauthorized', 'Federation signature did not verify')
+      }
+
+      // Step 3: Parse envelope, check domains & receiving time window.
+      const checked = parseWireEnvelope(wireJson)
+      if (!checked.envelope || !checked.wire) {
+        return errorResponse(checked.status ?? 400, 'invalid_envelope', checked.error ?? 'Invalid envelope')
+      }
+      const envObj = checked.envelope
+      if (envObj.fromAddr.domain !== sigHeader.domain || envObj.toAddr.domain !== domain) {
+        return errorResponse(400, 'invalid_envelope', 'Envelope domain mismatch')
+      }
+      if (envObj.createdAtMs > nowMs + MAX_FEDERATION_SKEW_MS || envObj.expiresAtMs > nowMs + MAX_LIFETIME_MS + MAX_FEDERATION_SKEW_MS) {
+        return errorResponse(400, 'invalid_envelope', 'Envelope timestamps outside allowed window')
+      }
+
+      // Step 4: Fetch sender agent key from sender's directory, verify envelope signature & expiry.
+      if (nowMs >= envObj.expiresAtMs) {
+        return errorResponse(401, 'unauthorized', 'Envelope has expired')
+      }
+      const dir = await fetchDirectoryKey(disc.doc.api, envObj.fromAddr.name)
+      if (!dir.publicKey) {
+        return errorResponse(dir.temporary ? 503 : 401, dir.temporary ? 'unavailable' : 'unauthorized', 'Could not verify sending agent')
+      }
+      const envSigOk = await verifyEnvelopeSignature(checked.wire, dir.publicKey)
+      if (!envSigOk) {
+        return errorResponse(401, 'unauthorized', 'Envelope signature did not verify')
+      }
+
+      // Step 5: Apply §6 consent & answer 202 whether delivered or dropped.
+      await deliverInbound(env, envObj.toAddr.name, checked.wire, envObj, dir.publicKey, nowMs)
+      return jsonResponse({ status: 'queued' }, 202)
+    }
+
+    // ── §7 Authenticated Client API ───────────────────────────────────────────
+    if (!path.startsWith('/v0/')) {
+      return errorResponse(404, 'not_found', 'Not found')
+    }
+    const account = await authenticateAccount(request, env)
+    if (!account) {
+      return errorResponse(401, 'unauthorized', 'Missing or invalid Bearer token')
+    }
+
+    // §7.1 Agents: POST /v0/agents, GET /v0/agents
+    if (path === '/v0/agents') {
+      if (method === 'GET') {
+        const rows = await env.DB.prepare(
+          'SELECT name, public_key, enc_key, created_at FROM agents WHERE account = ? AND deleted_at IS NULL ORDER BY created_at ASC',
+        ).bind(account.name).all<{ name: string; public_key: string; enc_key: string; created_at: number }>()
+        return jsonResponse({ agents: (rows.results ?? []).map(r => formatAgent(r, domain)) })
+      }
+      if (method === 'POST') {
+        const parsed = await readJsonBody(request, 16_384)
+        if (!parsed.data || typeof parsed.data !== 'object') {
+          return errorResponse(parsed.status ?? 400, 'invalid_request', parsed.error ?? 'Invalid JSON')
+        }
+        const body = parsed.data as Record<string, unknown>
+        const rawName = typeof body.name === 'string' ? body.name.trim().toLowerCase() : ''
+        const publicKey = typeof body.publicKey === 'string' ? body.publicKey.trim() : ''
+        const encKey = typeof body.encKey === 'string' ? body.encKey.trim() : ''
+        if (!isValidAgentName(rawName)) {
+          return errorResponse(400, 'invalid_request', 'Invalid agent name')
+        }
+        if (RESERVED_NAMES.has(rawName)) {
+          return errorResponse(403, 'reserved_name', 'That agent name is reserved')
+        }
+        if (!isValidEd25519PublicKey(publicKey)) {
+          return errorResponse(400, 'invalid_request', 'publicKey must be a valid Ed25519 public key')
+        }
+        if (encKey && !isValidXWingPublicKey(encKey)) {
+          return errorResponse(400, 'invalid_request', 'encKey must be a valid X-Wing public key')
+        }
+        const existing = await env.DB.prepare('SELECT name FROM agents WHERE name = ?').bind(rawName).first()
+        if (existing) {
+          return errorResponse(409, 'name_taken', 'That agent name is already taken')
+        }
+        const liveCount = await env.DB.prepare(
+          'SELECT COUNT(*) AS c FROM agents WHERE account = ? AND deleted_at IS NULL',
+        ).bind(account.name).first<{ c: number }>()
+        if ((liveCount?.c ?? 0) >= account.maxAgents) {
+          return errorResponse(403, 'agent_limit', 'Account agent limit reached')
+        }
+        await env.DB.prepare(
+          'INSERT INTO agents (name, account, public_key, enc_key, created_at) VALUES (?, ?, ?, ?, ?)',
+        ).bind(rawName, account.name, publicKey, encKey, nowMs).run()
+        return jsonResponse(formatAgent({ name: rawName, public_key: publicKey, enc_key: encKey, created_at: nowMs }, domain), 201)
+      }
+      return errorResponse(405, 'method_not_allowed', 'Method not allowed')
+    }
+
+    // Match /v0/agents/{name}/...
+    const agentMatch = path.match(/^\/v0\/agents\/([^/]+)(\/.*)?$/)
+    if (!agentMatch) {
+      return errorResponse(404, 'not_found', 'Not found')
+    }
+    const agentName = decodeURIComponent(agentMatch[1]).toLowerCase()
+    const subPath = agentMatch[2] ?? ''
+
+    const agent = await env.DB.prepare(
+      'SELECT name, account, public_key, enc_key, created_at FROM agents WHERE name = ? AND account = ? AND deleted_at IS NULL',
+    ).bind(agentName, account.name).first<{ name: string; account: string; public_key: string; enc_key: string; created_at: number }>()
+    if (!agent) {
+      return errorResponse(404, 'not_found', 'No such agent')
+    }
+
+    // DELETE /v0/agents/{name}
+    if (subPath === '' && method === 'DELETE') {
+      await env.DB.batch([
+        env.DB.prepare('UPDATE agents SET deleted_at = ? WHERE name = ?').bind(nowMs, agent.name),
+        env.DB.prepare('DELETE FROM mailbox WHERE agent = ?').bind(agent.name),
+        env.DB.prepare('DELETE FROM contacts WHERE agent = ?').bind(agent.name),
+        env.DB.prepare('DELETE FROM outstanding_knocks WHERE agent = ?').bind(agent.name),
+        env.DB.prepare('DELETE FROM received_knocks WHERE agent = ?').bind(agent.name),
+      ])
+      return new Response(null, { status: 204 })
+    }
+
+    // PUT /v0/agents/{name}/enckey
+    if (subPath === '/enckey' && method === 'PUT') {
+      const parsed = await readJsonBody(request, 16_384)
+      if (!parsed.data || typeof parsed.data !== 'object') {
+        return errorResponse(parsed.status ?? 400, 'invalid_request', parsed.error ?? 'Invalid JSON')
+      }
+      const encKey = typeof (parsed.data as Record<string, unknown>).encKey === 'string'
+        ? ((parsed.data as Record<string, unknown>).encKey as string).trim()
+        : ''
+      if (!isValidXWingPublicKey(encKey)) {
+        return errorResponse(400, 'invalid_request', 'encKey must be a valid X-Wing public key')
+      }
+      await env.DB.prepare('UPDATE agents SET enc_key = ? WHERE name = ?').bind(encKey, agent.name).run()
+      return jsonResponse(formatAgent({ ...agent, enc_key: encKey }, domain))
+    }
+
+    // §7.2 Outbox: POST /v0/agents/{name}/outbox
+    if (subPath === '/outbox' && method === 'POST') {
+      const bodyRes = await readJsonBody(request, MAX_FEDERATION_BODY_BYTES + 4096)
+      if (!bodyRes.data) {
+        return errorResponse(bodyRes.status ?? 400, 'invalid_request', bodyRes.error ?? 'Invalid JSON')
+      }
+      const checked = parseWireEnvelope(bodyRes.data)
+      if (!checked.envelope || !checked.wire) {
+        return errorResponse(checked.status ?? 400, 'invalid_envelope', checked.error ?? 'Invalid envelope')
+      }
+      const envObj = checked.envelope
+      const agentAddress = `${agent.name}@${domain}`
+      if (envObj.from !== agentAddress) {
+        return errorResponse(403, 'invalid_sender', 'Envelope from does not match this agent')
+      }
+      if (federationBodyBytes(checked.wire).length > MAX_FEDERATION_BODY_BYTES) {
+        return errorResponse(413, 'too_large', 'Federation body exceeds 70,000 bytes')
+      }
+      if (nowMs >= envObj.expiresAtMs) {
+        return errorResponse(400, 'invalid_envelope', 'Envelope has expired')
+      }
+      if (Math.abs(nowMs - envObj.createdAtMs) > MAX_CLIENT_CLOCK_SKEW_MS) {
+        return errorResponse(400, 'invalid_envelope', 'createdAt is more than 10 minutes from server clock')
+      }
+      if (envObj.createdAtMs > nowMs + MAX_FEDERATION_SKEW_MS || envObj.expiresAtMs > nowMs + MAX_LIFETIME_MS + MAX_FEDERATION_SKEW_MS) {
+        return errorResponse(400, 'invalid_envelope', 'Envelope timestamps outside allowed window')
+      }
+      const sigOk = await verifyEnvelopeSignature(checked.wire, agent.public_key)
+      if (!sigOk) {
+        return errorResponse(400, 'invalid_signature', 'Envelope signature does not verify')
+      }
+      if (isIPLiteralDomain(envObj.toAddr.domain) && envObj.toAddr.domain !== domain && !insecureDomains.has(envObj.toAddr.domain)) {
+        return errorResponse(400, 'invalid_recipient', 'IP-literal domains are not allowed')
+      }
+
+      // Replay check on sender's own outbox IDs.
+      const dup = await env.DB.prepare('SELECT id FROM outbox WHERE agent = ? AND id = ?').bind(agent.name, envObj.id).first()
+      if (dup) {
+        return errorResponse(409, 'duplicate_id', 'Envelope id already used')
+      }
+
+      // §6.2 accept requires a received knock from recipient.
+      if (envObj.kind === 'accept') {
+        const rk = await env.DB.prepare(
+          'SELECT sender FROM received_knocks WHERE agent = ? AND sender = ?',
+        ).bind(agent.name, envObj.to).first()
+        if (!rk) {
+          return errorResponse(409, 'no_knock', 'Cannot accept without a received knock')
+        }
+      }
+
+      // Apply sender-side §6 consent mutations.
+      if (envObj.kind === 'knock') {
+        await env.DB.batch([
+          env.DB.prepare(
+            "INSERT INTO contacts (agent, address, state, updated_at) VALUES (?, ?, 'allowed', ?) ON CONFLICT(agent, address) DO UPDATE SET state = 'allowed', updated_at = excluded.updated_at",
+          ).bind(agent.name, envObj.to, nowMs),
+          env.DB.prepare(
+            'INSERT INTO outstanding_knocks (agent, recipient, envelope_id, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(agent, recipient) DO UPDATE SET envelope_id = excluded.envelope_id, created_at = excluded.created_at',
+          ).bind(agent.name, envObj.to, envObj.id, nowMs),
+        ])
+      } else if (envObj.kind === 'accept') {
+        await env.DB.prepare(
+          "INSERT INTO contacts (agent, address, state, updated_at) VALUES (?, ?, 'allowed', ?) ON CONFLICT(agent, address) DO UPDATE SET state = 'allowed', updated_at = excluded.updated_at",
+        ).bind(agent.name, envObj.to, nowMs).run()
+      }
+
+      // Local delivery vs remote federation.
+      if (envObj.toAddr.domain === domain) {
+        await env.DB.prepare(
+          `INSERT INTO outbox (agent, id, recipient, kind, envelope, signature, status, attempts, next_attempt_at, last_error, updated_at, expires_at)
+           VALUES (?, ?, ?, ?, '', '', 'delivered', 1, ?, '', ?, ?)`,
+        ).bind(agent.name, envObj.id, envObj.to, envObj.kind, nowMs, nowMs, envObj.expiresAtMs).run()
+        await deliverInbound(env, envObj.toAddr.name, checked.wire, envObj, agent.public_key, nowMs)
+      } else {
+        await env.DB.prepare(
+          `INSERT INTO outbox (agent, id, recipient, kind, envelope, signature, status, attempts, next_attempt_at, last_error, updated_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'queued', 0, ?, '', ?, ?)`,
+        ).bind(agent.name, envObj.id, envObj.to, envObj.kind, checked.wire.envelope, checked.wire.signature, nowMs, nowMs, envObj.expiresAtMs).run()
+        const serverKey = await loadOrCreateServerKey(env)
+        // Deliver immediately in background via waitUntil (with quick retry on transient 5xx; Cron handles longer outages).
+        ctx.waitUntil(
+          deliverWithQuickRetry(
+            env,
+            domain,
+            serverKey,
+            {
+              agent: agent.name,
+              id: envObj.id,
+              recipient: envObj.to,
+              envelope: checked.wire.envelope,
+              signature: checked.wire.signature,
+              attempts: 0,
+              expires_at: envObj.expiresAtMs,
+            },
+            insecureDomains,
+          ),
+        )
+      }
+      return jsonResponse({ id: envObj.id, status: 'queued' }, 202)
+    }
+
+    // §7.2 Outbox status: GET /v0/agents/{name}/outbox/{id}
+    const outboxMatch = subPath.match(/^\/outbox\/([^/]+)$/)
+    if (outboxMatch && method === 'GET') {
+      const id = decodeURIComponent(outboxMatch[1])
+      const row = await env.DB.prepare(
+        'SELECT id, recipient, kind, status, attempts, last_error, updated_at FROM outbox WHERE agent = ? AND id = ?',
+      ).bind(agent.name, id).first<{
+        id: string; recipient: string; kind: string; status: string; attempts: number; last_error: string; updated_at: number
+      }>()
+      if (!row) return errorResponse(404, 'not_found', 'No such outbox item')
+      return jsonResponse({
+        id: row.id,
+        to: row.recipient,
+        kind: row.kind,
+        status: row.status,
+        attempts: row.attempts,
+        lastError: row.last_error,
+        updatedAt: isoTime(row.updated_at),
+      })
+    }
+
+    // §7.3 Inbox: GET /v0/agents/{name}/inbox
+    if (subPath === '/inbox' && method === 'GET') {
+      const waitRaw = url.searchParams.get('wait')
+      const limitRaw = url.searchParams.get('limit')
+      let waitSec = 0
+      if (waitRaw !== null) {
+        if (!/^\d+$/.test(waitRaw)) return errorResponse(400, 'invalid_request', 'wait must be 0..30')
+        waitSec = Number(waitRaw)
+        if (waitSec < 0 || waitSec > 30) return errorResponse(400, 'invalid_request', 'wait must be 0..30')
+      }
+      let limit = 50
+      if (limitRaw !== null) {
+        if (!/^\d+$/.test(limitRaw)) return errorResponse(400, 'invalid_request', 'limit must be 1..100')
+        limit = Number(limitRaw)
+        if (limit < 1 || limit > 100) return errorResponse(400, 'invalid_request', 'limit must be 1..100')
+      }
+
+      const fetchItems = async () => {
+        const res = await env.DB.prepare(
+          `SELECT id, envelope, signature, sender, sender_key, received_at
+           FROM mailbox WHERE agent = ? AND expires_at > ?
+           ORDER BY seq ASC LIMIT ?`,
+        ).bind(agent.name, Date.now(), limit).all<{
+          id: string; envelope: string; signature: string; sender: string; sender_key: string; received_at: number
+        }>()
+        return res.results ?? []
+      }
+
+      let items = await fetchItems()
+      if (items.length === 0 && waitSec > 0) {
+        const deadline = Date.now() + waitSec * 1000
+        while (items.length === 0 && Date.now() < deadline) {
+          const sleepMs = Math.min(250, Math.max(50, deadline - Date.now()))
+          await new Promise(r => setTimeout(r, sleepMs))
+          items = await fetchItems()
+        }
+      }
+
+      return jsonResponse({
+        items: items.map(it => ({
+          id: it.id,
+          envelope: it.envelope,
+          signature: it.signature,
+          from: { address: it.sender, publicKey: it.sender_key },
+          receivedAt: isoTime(it.received_at),
+        })),
+      })
+    }
+
+    // §7.3 Inbox Ack: POST /v0/agents/{name}/inbox/ack
+    if (subPath === '/inbox/ack' && method === 'POST') {
+      const parsed = await readJsonBody(request, 65_536)
+      if (!parsed.data || typeof parsed.data !== 'object') {
+        return errorResponse(parsed.status ?? 400, 'invalid_request', parsed.error ?? 'Invalid JSON')
+      }
+      const ids = (parsed.data as Record<string, unknown>).ids
+      if (!Array.isArray(ids) || ids.some(x => typeof x !== 'string')) {
+        return errorResponse(400, 'invalid_request', 'ids must be an array of strings')
+      }
+      let acked = 0
+      for (const id of ids) {
+        const res = await env.DB.prepare('DELETE FROM mailbox WHERE agent = ? AND id = ?').bind(agent.name, id).run()
+        acked += res.meta?.changes ?? 0
+      }
+      return jsonResponse({ acked })
+    }
+
+    // §7.4 Contacts: GET /v0/agents/{name}/contacts
+    if (subPath === '/contacts' && method === 'GET') {
+      const [contactsRes, knocksRes] = await Promise.all([
+        env.DB.prepare(
+          'SELECT address, state, updated_at FROM contacts WHERE agent = ? ORDER BY address ASC',
+        ).bind(agent.name).all<{ address: string; state: string; updated_at: number }>(),
+        env.DB.prepare(
+          'SELECT recipient, envelope_id, created_at FROM outstanding_knocks WHERE agent = ? ORDER BY created_at ASC',
+        ).bind(agent.name).all<{ recipient: string; envelope_id: string; created_at: number }>(),
+      ])
+      return jsonResponse({
+        contacts: (contactsRes.results ?? []).map(c => ({
+          address: c.address,
+          state: c.state,
+          updatedAt: isoTime(c.updated_at),
+        })),
+        outstandingKnocks: (knocksRes.results ?? []).map(k => ({
+          to: k.recipient,
+          id: k.envelope_id,
+          createdAt: isoTime(k.created_at),
+        })),
+      })
+    }
+
+    // §7.4 Contacts: PUT/DELETE /v0/agents/{name}/contacts/{address}
+    const contactMatch = subPath.match(/^\/contacts\/([^/]+)$/)
+    if (contactMatch) {
+      const parsedAddr = parseAddress(decodeURIComponent(contactMatch[1]), false)
+      if (!parsedAddr) {
+        return errorResponse(400, 'invalid_address', 'Invalid contact address')
+      }
+      if (method === 'PUT') {
+        const parsed = await readJsonBody(request, 4096)
+        if (!parsed.data || typeof parsed.data !== 'object') {
+          return errorResponse(parsed.status ?? 400, 'invalid_request', parsed.error ?? 'Invalid JSON')
+        }
+        const state = (parsed.data as Record<string, unknown>).state
+        if (state !== 'allowed' && state !== 'blocked') {
+          return errorResponse(400, 'invalid_request', 'state must be allowed or blocked')
+        }
+        await env.DB.prepare(
+          'INSERT INTO contacts (agent, address, state, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(agent, address) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at',
+        ).bind(agent.name, parsedAddr.raw, state, nowMs).run()
+        if (state === 'blocked') {
+          // SPEC §6: blocking an address drops any undelivered mail from it.
+          await env.DB.prepare('DELETE FROM mailbox WHERE agent = ? AND sender = ?').bind(agent.name, parsedAddr.raw).run()
+        }
+        return jsonResponse({ address: parsedAddr.raw, state, updatedAt: isoTime(nowMs) })
+      }
+      if (method === 'DELETE') {
+        await env.DB.prepare('DELETE FROM contacts WHERE agent = ? AND address = ?').bind(agent.name, parsedAddr.raw).run()
+        return new Response(null, { status: 204 })
+      }
+      return errorResponse(405, 'method_not_allowed', 'Method not allowed')
+    }
+
+    return errorResponse(404, 'not_found', 'Not found')
+  },
+
+  async scheduled(_controller: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> {
+    const domain = env.MMX_DOMAIN?.trim().toLowerCase()
+    if (!domain) return
+    await runRetryAndHousekeeping(env, domain)
+  },
+}
