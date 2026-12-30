@@ -662,6 +662,13 @@ export default {
         }
         return errorResponse(401, 'unauthorized', 'Invalid admin credentials')
       }
+      // Defense-in-depth CSRF check for cookie-authenticated mutations.
+      if (check.via === 'cookie' && method !== 'GET' && method !== 'HEAD') {
+        const origin = request.headers.get('Origin')
+        if (origin && origin !== url.origin) {
+          return errorResponse(403, 'csrf_rejected', 'Cross-origin request rejected')
+        }
+      }
 
       // GET /v0/admin/settings
       if (method === 'GET' && path === '/v0/admin/settings') {

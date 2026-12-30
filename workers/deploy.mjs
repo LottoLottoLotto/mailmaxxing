@@ -241,6 +241,7 @@ async function main() {
       console.log(JSON.stringify(result, null, 2))
     } else {
       console.log(`\nLive! https://${opts.domain}/.well-known/mailmaxxing`)
+      console.log(`Web Portal: https://${opts.domain}/`)
       console.log(`Admin token saved (0600): ${tokenFile}`)
       if (provisioned) {
         console.log(`Account "${provisioned.account}" token (shown once): ${provisioned.token}`)

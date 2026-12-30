@@ -4,3 +4,9 @@
 
 __pycache__/
 *.pyc
+
+workers/node_modules/
+workers/.wrangler/
+workers/package-lock.json
+receptionist-bench/results/
+receptionist-bench/out/

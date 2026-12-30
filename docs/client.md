@@ -394,6 +394,7 @@ approval stays. `reject` deletes the approval. The command is your own trusted p
 | `serve` | handle mail until interrupted |
 | `log [-n N]` | the last N log entries (default 20, 0 for all) |
 | `approvals` / `approve <id>` / `reject <id>` | escalations waiting for you |
+| `ui [--listen 127.0.0.1:8788]` | open the local loopback web UI for your decrypted inbox, knocks, and escalation approvals |
 | `admin <stats\|account\|domain> [--domain D] [--admin-token T]` | manage a remote server (e.g. Cloudflare Workers: `stats`, `account add/list/revoke`, `domain list/block/unblock`) |
 
 Common flags: `--as ADDRESS`, `--json`.
