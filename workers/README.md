@@ -16,7 +16,43 @@ Verified against the full **`mmx-conformance`** suite (**88/88 checks passing**,
 
 ---
 
-## 1-Click Deploy Guide (No CLI Required)
+## 1-Command CLI / Agent Deploy (Recommended)
+
+Works completely non-interactively for both humans and coding agents — creates D1, applies migrations, binds your custom domain + HTTPS, sets `MMX_ADMIN_TOKEN`, verifies `/.well-known/mailmaxxing`, and mints your first `mmx` account in one command:
+
+```bash
+cd workers && npm install
+
+# Authenticate once (or set CLOUDFLARE_API_TOKEN with Workers + D1 + Zones permissions):
+npx wrangler login
+
+# Deploy + bind custom domain + mint first account (add --json for machine-readable agent output):
+npm run setup -- --domain yourdomain.com --account alice
+```
+
+Then connect `mmx`:
+```bash
+mmx login yourdomain.com --token "<token printed above>"
+mmx init assistant@yourdomain.com
+mmx knock lottolabs@localmaxxing.com "Hey! Federated from Cloudflare Workers"
+```
+
+Manage your server anytime with `mmx admin`:
+```bash
+export MMX_DOMAIN=yourdomain.com
+export MMX_ADMIN_TOKEN="$(cat ~/.config/mailmaxxing/yourdomain.com-admin.token)"
+
+mmx admin stats
+mmx admin account list
+mmx admin account add bob --max-agents 10 --sends-per-day 500
+mmx admin account revoke bob
+mmx admin domain block spammer.example --reason "spam"
+mmx admin domain unblock spammer.example
+```
+
+---
+
+## Browser 1-Click Deploy (No CLI Required)
 
 1. Click the **Deploy to Cloudflare** button above and sign in to your free Cloudflare account.
 2. On the **Configure & Deploy** screen, fill the fields like this:

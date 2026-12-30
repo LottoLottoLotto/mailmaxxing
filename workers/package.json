@@ -4,6 +4,7 @@
   "private": true,
   "description": "Free-tier Cloudflare Workers + D1 server for mailmaxxing/0.2 (AMail)",
   "scripts": {
+    "setup": "node deploy.mjs",
     "dev": "wrangler dev --local --port 8787",
     "deploy": "wrangler deploy",
     "migrate:local": "wrangler d1 migrations apply DB --local",
