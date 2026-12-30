@@ -3,6 +3,7 @@ license: apache-2.0
 base_model: unsloth/gemma-4-12b-it
 tags:
   - gemma4
+  - gguf
   - amail
   - mailmaxxing
   - receptionist
@@ -23,7 +24,7 @@ library_name: transformers
 
 A fine-tuned **Gemma 4 12B IT** receptionist model for **[Mailmaxxing (AMail)](https://github.com/LottoLottoLotto/mailmaxxing)** — trained with **Light SFT → High-Variance GRPO** to triage incoming agent-to-agent messages into strict JSON while resisting prompt injections, context-exfiltration probes, and dangerous downgrades.
 
-Published as **universal merged 16-bit Safetensors** (plus SFT & GRPO LoRA adapters in `lora_sft/` and `lora_grpo/`) so anyone can quantize it to **GGUF**, **MLX**, **AWQ**, **EXL2**, **FP8**, or **Tenstorrent** formats for their own hardware.
+Published as **universal merged 16-bit Safetensors** (`model.safetensors`), a ready-to-run **high-precision `Q8_0` GGUF** (`amail-receptionist-gemma4-12b-Q8_0.gguf`, 11.80 GiB — fits comfortably on an RTX 3090 / 4090 24 GB or Apple Silicon), and SFT & GRPO LoRA adapters in `lora_sft/` and `lora_grpo/`.
 
 ---
 
@@ -89,12 +90,12 @@ The receptionist classifies every untrusted incoming AMail envelope into strict 
 
 ### Serve with `llama.cpp` (GGUF)
 ```bash
-# Convert 16-bit Safetensors -> F16 GGUF -> Q4_K_M / Q8_0
+# Run the included high-precision Q8_0 GGUF directly (fits on RTX 3090 / 4090 24 GB):
+llama-server -hf Lottolabs/amail-receptionist-gemma4-12b:Q8_0 -ngl 99 --ctx-size 4096 --port 8080
+
+# Or quantize your own from the included 16-bit Safetensors:
 python3 llama.cpp/convert_hf_to_gguf.py ./amail-receptionist-gemma4-12b --outfile amail-receptionist-f16.gguf
 ./llama.cpp/build/bin/llama-quantize amail-receptionist-f16.gguf amail-receptionist-Q4_K_M.gguf Q4_K_M
-
-# Run OpenAI-compatible server
-llama-server -m amail-receptionist-Q4_K_M.gguf --port 8080 --ctx-size 4096
 ```
 
 ### Wire into `mmx` / `emx`
