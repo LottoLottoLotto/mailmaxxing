@@ -475,7 +475,7 @@ async function runRetryAndHousekeeping(env: Env, domain: string): Promise<void> 
   const serverKey = await loadOrCreateServerKey(env)
 
   const due = await env.DB.prepare(
-    "SELECT agent, id, recipient, envelope, signature, attempts, expires_at FROM outbox WHERE status = 'queued' AND next_attempt_at <= ? LIMIT 25",
+    "SELECT agent, id, recipient, envelope, signature, attempts, expires_at FROM outbox WHERE status = 'queued' AND next_attempt_at <= ? LIMIT 15",
   ).bind(nowMs).all<{ agent: string; id: string; recipient: string; envelope: string; signature: string; attempts: number; expires_at: number }>()
 
   for (const row of due.results ?? []) {
@@ -950,7 +950,16 @@ export default {
       if (!disc.doc) {
         return errorResponse(disc.temporary ? 503 : 401, disc.temporary ? 'unavailable' : 'unauthorized', 'Could not verify sending server')
       }
-      const fedSigOk = await verifyFederationRequest(sigHeader, path, domain, dateHeader, rawBuf, disc.doc.serverKeys)
+      let discDoc = disc.doc
+      let fedSigOk = await verifyFederationRequest(sigHeader, path, domain, dateHeader, rawBuf, discDoc.serverKeys)
+      if (!fedSigOk) {
+        // Retry once bypassing discovery cache in case the sending server just rotated its signing key.
+        const fresh = await fetchDiscovery(sigHeader.domain, insecureDomains, true)
+        if (fresh.doc) {
+          discDoc = fresh.doc
+          fedSigOk = await verifyFederationRequest(sigHeader, path, domain, dateHeader, rawBuf, discDoc.serverKeys)
+        }
+      }
       if (!fedSigOk) {
         return errorResponse(401, 'unauthorized', 'Federation signature did not verify')
       }
@@ -972,7 +981,7 @@ export default {
       if (nowMs >= envObj.expiresAtMs) {
         return errorResponse(401, 'unauthorized', 'Envelope has expired')
       }
-      const dir = await fetchDirectoryKey(disc.doc.api, envObj.fromAddr.name)
+      const dir = await fetchDirectoryKey(discDoc.api, envObj.fromAddr.name)
       if (!dir.publicKey) {
         return errorResponse(dir.temporary ? 503 : 401, dir.temporary ? 'unavailable' : 'unauthorized', 'Could not verify sending agent')
       }
@@ -1239,10 +1248,13 @@ export default {
       let items = await fetchItems()
       if (items.length === 0 && waitSec > 0) {
         const deadline = Date.now() + waitSec * 1000
+        // Exponential backoff (250ms -> 500ms -> 1s -> 2s) cuts idle D1 reads ~7x on Workers Free.
+        let stepMs = 250
         while (items.length === 0 && Date.now() < deadline) {
-          const sleepMs = Math.min(250, Math.max(50, deadline - Date.now()))
+          const sleepMs = Math.min(stepMs, Math.max(50, deadline - Date.now()))
           await new Promise(r => setTimeout(r, sleepMs))
           items = await fetchItems()
+          if (stepMs < 2000) stepMs = Math.min(2000, stepMs * 2)
         }
       }
 

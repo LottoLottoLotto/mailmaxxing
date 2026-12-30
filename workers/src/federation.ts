@@ -38,14 +38,26 @@ export function validateApiBaseUrl(apiUrl: string, allowInsecure: boolean): bool
   return false
 }
 
+const DISCOVERY_CACHE_TTL_MS = 5 * 60 * 1000 // 5 minutes (matches Cache-Control: max-age=300)
+const DISCOVERY_CACHE_MAX = 256
+const discoveryCache = new Map<string, { doc: DiscoveryDoc; expiresAt: number }>()
+
 export async function fetchDiscovery(
   domain: string,
   insecureDomains: Set<string>,
+  bypassCache = false,
 ): Promise<{ doc?: DiscoveryDoc; temporary?: boolean; error?: string }> {
   const lower = domain.toLowerCase()
   const allowInsecure = insecureDomains.has(lower)
   if (isIPLiteralDomain(lower) && !allowInsecure) {
     return { temporary: false, error: 'ip literal domain not allowed' }
+  }
+  const now = Date.now()
+  if (!allowInsecure && !bypassCache) {
+    const cached = discoveryCache.get(lower)
+    if (cached && cached.expiresAt > now) {
+      return { doc: cached.doc }
+    }
   }
   const scheme = allowInsecure ? 'http' : 'https'
   const url = `${scheme}://${lower}/.well-known/mailmaxxing`
@@ -82,6 +94,13 @@ export async function fetchDiscovery(
   }
   if (doc.serverKeys.some(k => !k || typeof k.kid !== 'string' || !k.kid || typeof k.publicKey !== 'string' || !isValidEd25519PublicKey(k.publicKey))) {
     return { temporary: false, error: 'discovery invalid server keys' }
+  }
+  if (!allowInsecure) {
+    if (discoveryCache.size >= DISCOVERY_CACHE_MAX) {
+      const oldest = discoveryCache.keys().next().value
+      if (oldest) discoveryCache.delete(oldest)
+    }
+    discoveryCache.set(lower, { doc, expiresAt: now + DISCOVERY_CACHE_TTL_MS })
   }
   return { doc }
 }
