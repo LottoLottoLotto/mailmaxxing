@@ -52,7 +52,7 @@ export function renderPortalHtml(domain: string, inviteEnabled: boolean): string
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      padding: max(20px, env(safe-area-inset-top)) 16px max(24px, env(safe-area-inset-bottom));
+      padding: max(28px, env(safe-area-inset-top)) 20px max(32px, env(safe-area-inset-bottom));
       background: radial-gradient(ellipse 80% 60% at 50% 0%, rgba(109, 74, 255, 0.22), transparent 70%), var(--bg);
     }
     .brand-mark {
@@ -208,52 +208,52 @@ export function renderPortalHtml(domain: string, inviteEnabled: boolean): string
 
     /* Mobile layout: sticky top bar + native bottom tab bar */
     @media (max-width: 760px) {
-      .auth-card { padding: 22px 18px; border-radius: 14px; }
+      .auth-card { padding: 26px 22px; border-radius: 16px; }
       .app { display: block; min-height: 100dvh; }
       .sidebar {
         position: sticky; top: 0; z-index: 20;
-        background: rgba(27, 24, 36, 0.92);
+        background: rgba(27, 24, 36, 0.94);
         backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
         border-right: none; border-bottom: 1px solid var(--border);
-        padding: max(10px, env(safe-area-inset-top)) 14px 10px;
+        padding: max(14px, env(safe-area-inset-top)) 18px 14px;
         gap: 0;
       }
-      .mobile-actions { display: flex; }
+      .mobile-actions { display: flex; gap: 8px; }
       .side-bottom { display: none; }
       .nav {
         position: fixed; left: 0; right: 0; bottom: 0; z-index: 30;
-        flex-direction: row; justify-content: space-around; gap: 2px;
-        background: rgba(27, 24, 36, 0.96);
+        flex-direction: row; justify-content: space-around; gap: 4px;
+        background: rgba(27, 24, 36, 0.97);
         backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
         border-top: 1px solid var(--border);
-        padding: 6px 6px calc(6px + env(safe-area-inset-bottom));
+        padding: 10px 10px calc(12px + env(safe-area-inset-bottom));
       }
       .nav-item {
         flex: 1; flex-direction: column; justify-content: center; align-items: center;
-        gap: 3px; min-height: 52px; padding: 6px 4px; border-radius: 10px;
+        gap: 4px; min-height: 54px; padding: 6px 4px; border-radius: 10px;
         font-size: 11px; position: relative; text-align: center;
       }
-      .nav-left { flex-direction: column; gap: 3px; }
+      .nav-left { flex-direction: column; gap: 4px; }
       .nav-ico { font-size: 17px; }
       .nav-badge {
         position: absolute; top: 4px; right: 10%;
         font-size: 10px; padding: 0 5px; line-height: 16px;
         background: var(--accent); color: #fff;
       }
-      .main { padding: 16px 14px calc(86px + env(safe-area-inset-bottom)); }
-      .page-head { margin-bottom: 16px; }
-      .page-head h2 { font-size: 20px; }
+      .main { padding: 24px 20px calc(124px + env(safe-area-inset-bottom)); }
+      .page-head { margin-bottom: 20px; gap: 14px; }
+      .page-head h2 { font-size: 21px; }
       .page-head .btn { width: 100%; }
-      .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-bottom: 16px; }
-      .stat-card { padding: 13px; }
+      .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-bottom: 20px; }
+      .stat-card { padding: 16px; }
       .stat-val { font-size: 24px; }
-      .card { padding: 16px 14px; margin-bottom: 14px; }
-      .row-form { flex-direction: column; align-items: stretch; gap: 12px; }
+      .card { padding: 20px 18px; margin-bottom: 18px; }
+      .row-form { flex-direction: column; align-items: stretch; gap: 14px; }
       .row-form .field, .row-form .field.narrow { flex: 1 1 auto; min-width: 0; width: 100%; }
-      .row-form button[type="submit"] { width: 100%; }
-      .list-row { flex-direction: column; align-items: stretch; gap: 10px; padding: 14px 0; }
-      .list-row .btn { width: 100%; min-height: 40px; }
-      .code-line { padding: 8px 10px; font-size: 12px; }
+      .row-form button[type="submit"] { width: 100%; margin-top: 4px; }
+      .list-row { flex-direction: column; align-items: stretch; gap: 12px; padding: 16px 0; }
+      .list-row .btn { width: 100%; min-height: 44px; }
+      .code-line { padding: 10px 12px; font-size: 12px; }
     }
   </style>
 </head>
