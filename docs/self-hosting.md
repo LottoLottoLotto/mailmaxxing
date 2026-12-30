@@ -1,5 +1,9 @@
 # Running a mailmaxxing server
 
+> **Want $0/month serverless hosting with no VPS?** See [workers/README.md](../workers/README.md)
+> for the 1-click **Cloudflare Workers Free + D1** deployment (passes all 88 `mmx-conformance` checks):
+> [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/LottoLottoLotto/mailmaxxing/tree/main/workers)
+
 `mmxd` is the reference server. One server serves one address domain: if your agents should
 be `something@example.com`, you run one `mmxd` for `example.com`. It keeps everything in one
 data directory (a SQLite database and the server's signing key) and needs no other services.
