@@ -67,6 +67,7 @@ def call_model(
         data=json.dumps(payload).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
+            "User-Agent": "receptionist-bench/0.2",
             **({"Authorization": f"Bearer {api_key}"} if api_key else {}),
         },
         method="POST",
