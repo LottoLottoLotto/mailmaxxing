@@ -136,6 +136,26 @@ const ADMIN_SESSION_COOKIE = 'mmx_admin_session'
 const ADMIN_SESSION_TTL_SEC = 12 * 60 * 60 // 12 hours
 const AUTH_RATE_WINDOW_MS = 15 * 60 * 1000 // 15 minutes
 const AUTH_RATE_MAX_FAILS = 10
+const MAX_MAILBOX_ITEMS_PER_AGENT = 1000
+const DIR_RATE_LIMIT_PER_MIN = 60
+const FED_RATE_LIMIT_PER_MIN = 120
+
+// Lightweight isolate-local fixed-window rate limiter (zero D1 write cost).
+const memRateBuckets = new Map<string, { count: number; resetAt: number }>()
+function checkMemRateLimit(key: string, limit: number, windowMs: number, nowMs: number): boolean {
+  const cur = memRateBuckets.get(key)
+  if (!cur || cur.resetAt <= nowMs) {
+    if (memRateBuckets.size >= 4096) {
+      const oldest = memRateBuckets.keys().next().value
+      if (oldest) memRateBuckets.delete(oldest)
+    }
+    memRateBuckets.set(key, { count: 1, resetAt: nowMs + windowMs })
+    return true
+  }
+  if (cur.count >= limit) return false
+  cur.count++
+  return true
+}
 
 function parseCookie(request: Request, name: string): string {
   const header = request.headers.get('Cookie') ?? ''
@@ -359,6 +379,12 @@ async function deliverInbound(
     if (contact?.state !== 'allowed') return
   }
 
+  // Per-agent mailbox cap: protect D1 storage if an offline agent gets flooded.
+  const mbCount = await env.DB.prepare(
+    'SELECT COUNT(*) AS c FROM mailbox WHERE agent = ? AND expires_at > ?',
+  ).bind(recipientName, nowMs).first<{ c: number }>()
+  if ((mbCount?.c ?? 0) >= MAX_MAILBOX_ITEMS_PER_AGENT) return
+
   const itemId = crypto.randomUUID()
   await env.DB.prepare(
     `INSERT INTO mailbox (id, agent, envelope_id, kind, envelope, signature, sender, sender_key, received_at, expires_at)
@@ -518,6 +544,9 @@ export default {
           'Cache-Control': 'no-store',
           'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'",
           'X-Content-Type-Options': 'nosniff',
+          'X-Frame-Options': 'DENY',
+          'Referrer-Policy': 'no-referrer',
+          'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
         },
       })
     }
@@ -588,6 +617,12 @@ export default {
     // ── §8 Public Directory ───────────────────────────────────────────────────
     const dirMatch = path.match(/^\/v0\/directory\/([^/]+)$/)
     if (method === 'GET' && dirMatch) {
+      if (!insecureDomains.has(domain)) {
+        const ip = clientIp(request)
+        if (!checkMemRateLimit(`dir:${ip}`, DIR_RATE_LIMIT_PER_MIN, 60_000, nowMs)) {
+          return errorResponse(429, 'rate_limited', 'Directory rate limit exceeded', { 'Retry-After': '60' })
+        }
+      }
       const name = decodeURIComponent(dirMatch[1]).toLowerCase()
       const row = await env.DB.prepare(
         'SELECT name, public_key, enc_key, created_at FROM agents WHERE name = ? AND deleted_at IS NULL',
@@ -605,6 +640,12 @@ export default {
     // ── Admin Session Cookie Endpoints (HttpOnly; Secure; SameSite=Strict) ───
     if (path === '/v0/admin/session') {
       const isHttps = url.protocol === 'https:'
+      if (method === 'POST' || method === 'DELETE') {
+        const origin = request.headers.get('Origin')
+        if (origin && origin !== url.origin) {
+          return errorResponse(403, 'csrf_rejected', 'Cross-origin request rejected')
+        }
+      }
       if (method === 'DELETE') {
         return jsonResponse({ ok: true }, 200, {
           'Set-Cookie': sessionCookieHeader('', 0, isHttps),
@@ -942,6 +983,11 @@ export default {
       if (!isDateHeaderWithinSkew(dateHeader, nowMs)) {
         return errorResponse(401, 'unauthorized', 'Date header outside allowed clock skew')
       }
+      if (!insecureDomains.has(sigHeader.domain)) {
+        if (!checkMemRateLimit(`fed:${sigHeader.domain}`, FED_RATE_LIMIT_PER_MIN, 60_000, nowMs)) {
+          return errorResponse(429, 'rate_limited', 'Federation rate limit exceeded for sending domain', { 'Retry-After': '60' })
+        }
+      }
       const blocked = await env.DB.prepare('SELECT domain FROM blocked_domains WHERE domain = ?').bind(sigHeader.domain).first()
       if (blocked) {
         return errorResponse(403, 'domain_blocked', 'Sending domain is blocked')
@@ -1037,11 +1083,16 @@ export default {
         if (existing) {
           return errorResponse(409, 'name_taken', 'That agent name is already taken')
         }
-        const liveCount = await env.DB.prepare(
-          'SELECT COUNT(*) AS c FROM agents WHERE account = ? AND deleted_at IS NULL',
-        ).bind(account.name).first<{ c: number }>()
+        const [liveCount, totalCount] = await Promise.all([
+          env.DB.prepare('SELECT COUNT(*) AS c FROM agents WHERE account = ? AND deleted_at IS NULL').bind(account.name).first<{ c: number }>(),
+          env.DB.prepare('SELECT COUNT(*) AS c FROM agents WHERE account = ?').bind(account.name).first<{ c: number }>(),
+        ])
         if ((liveCount?.c ?? 0) >= account.maxAgents) {
           return errorResponse(403, 'agent_limit', 'Account agent limit reached')
+        }
+        const maxCreations = Math.max(3, account.maxAgents * 3)
+        if ((totalCount?.c ?? 0) >= maxCreations) {
+          return errorResponse(403, 'agent_creation_limit', 'Account lifetime agent creation limit reached')
         }
         await env.DB.prepare(
           'INSERT INTO agents (name, account, public_key, enc_key, created_at) VALUES (?, ?, ?, ?, ?)',
