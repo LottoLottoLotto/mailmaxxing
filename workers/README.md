@@ -13,6 +13,7 @@ Verified against the full **`mmx-conformance`** suite (**88/88 checks passing**,
 - **Cloudflare D1 Free:** 5 GB SQLite storage, 5M reads/day, 100k writes/day
 - **Cron Triggers Free:** retries queued federated deliveries & purges expired envelopes every 2 minutes
 - **Server Ed25519 key:** auto-generated in WebCrypto on first request and stored in D1 (or pinned via `MMX_SERVER_KEY` secret)
+- **Built-in Web Portal (`https://yourdomain.com/`):** Proton-style dark admin UI served right from the Worker — sign in with `MMX_ADMIN_TOKEN` to view stats, mint/revoke `mmx` account tokens, manage blocked domains, and copy `mmx login` commands. Optionally set `MMX_INVITE_CODE` (`npx wrangler secret put MMX_INVITE_CODE`) to enable a self-service **Invite Code** tab for friends/teammates to claim an account and get their `mmx` token.
 
 ---
 

@@ -32,6 +32,7 @@ import {
   parseInsecureDomains,
   verifyFederationRequest,
 } from './federation'
+import { PORTAL_JS, renderPortalHtml } from './ui'
 
 export interface Env {
   DB: D1Database
@@ -41,8 +42,10 @@ export interface Env {
   // Optional secrets:
   // MMX_SERVER_KEY: 32-byte raw Ed25519 seed (base64url). Auto-generated and stored in D1 if unset.
   MMX_SERVER_KEY?: string
-  // MMX_ADMIN_TOKEN: Bearer token for POST /v0/admin/accounts to mint account tokens.
+  // MMX_ADMIN_TOKEN: Bearer token for /v0/admin/* and the built-in web portal.
   MMX_ADMIN_TOKEN?: string
+  // MMX_INVITE_CODE: Optional invite code enabling self-service account claiming via POST /v0/invite/claim.
+  MMX_INVITE_CODE?: string
 }
 
 const RESERVED_NAMES = new Set([
@@ -362,9 +365,72 @@ export default {
     const { domain, api } = resolveDomainAndApi(request, env)
     const insecureDomains = parseInsecureDomains(env.MMX_INSECURE_HTTP_DOMAINS)
 
-    // ── Health / Landing ───────────────────────────────────────────────────────
-    if (method === 'GET' && (path === '/' || path === '/healthz')) {
+    // ── Health / Web Portal ───────────────────────────────────────────────────
+    if (method === 'GET' && path === '/healthz') {
       return jsonResponse({ ok: true, protocol: PROTOCOL_VERSION, domain, api })
+    }
+    if (method === 'GET' && path === '/') {
+      const html = renderPortalHtml(domain, Boolean(env.MMX_INVITE_CODE?.trim()))
+      return new Response(html, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'",
+          'X-Content-Type-Options': 'nosniff',
+        },
+      })
+    }
+    if (method === 'GET' && path === '/ui/app.js') {
+      return new Response(PORTAL_JS, {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/javascript; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      })
+    }
+
+    // ── Optional Invite-Code Account Claim (gated by MMX_INVITE_CODE secret) ─
+    if (method === 'POST' && path === '/v0/invite/claim') {
+      const expectedCode = env.MMX_INVITE_CODE?.trim() ?? ''
+      if (!expectedCode) {
+        return errorResponse(404, 'not_found', 'Invite signups are not enabled on this server')
+      }
+      const parsedBody = await readJsonBody(request, 8_192)
+      if (!parsedBody.data || typeof parsedBody.data !== 'object') {
+        return errorResponse(parsedBody.status ?? 400, 'invalid_request', parsedBody.error ?? 'Invalid JSON')
+      }
+      const b = parsedBody.data as Record<string, unknown>
+      const inviteCode = typeof b.inviteCode === 'string' ? b.inviteCode.trim() : ''
+      const name = typeof b.name === 'string' ? b.name.trim().toLowerCase() : ''
+      if (!inviteCode) {
+        return errorResponse(400, 'invalid_request', 'Invite code is required')
+      }
+      // Constant-time comparison via SHA-256 digest
+      const [gotHash, wantHash] = await Promise.all([sha256Hex(inviteCode), sha256Hex(expectedCode)])
+      let diff = 0
+      for (let i = 0; i < gotHash.length; i++) diff |= gotHash.charCodeAt(i) ^ wantHash.charCodeAt(i)
+      if (diff !== 0) {
+        return errorResponse(401, 'invalid_invite', 'Invalid invite code')
+      }
+      if (!name || !/^[a-z0-9._-]{1,64}$/.test(name)) {
+        return errorResponse(400, 'invalid_request', 'Account name must match ^[a-z0-9._-]{1,64}$')
+      }
+      const existing = await env.DB.prepare('SELECT name FROM accounts WHERE name = ?').bind(name).first<{ name: string }>()
+      if (existing) {
+        return errorResponse(409, 'account_taken', 'That account name is already taken')
+      }
+      await env.DB.prepare(
+        'INSERT INTO accounts (name, max_agents, sends_per_day, created_at) VALUES (?, ?, ?, ?)',
+      ).bind(name, 5, 200, nowMs).run()
+      const token = randomToken()
+      const hash = await sha256Hex(token)
+      await env.DB.prepare(
+        'INSERT INTO tokens (hash, account, created_at) VALUES (?, ?, ?)',
+      ).bind(hash, name, nowMs).run()
+      return jsonResponse({ account: name, token, domain, api }, 201)
     }
 
     // ── §3 Discovery ──────────────────────────────────────────────────────────
