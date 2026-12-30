@@ -90,7 +90,47 @@ const INIT_SQL: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS blocked_domains (domain TEXT PRIMARY KEY, reason TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS auth_failures (ip TEXT NOT NULL, failed_at INTEGER NOT NULL)`,
   `CREATE INDEX IF NOT EXISTS auth_failures_ip ON auth_failures(ip, failed_at)`,
+  `CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)`,
 ]
+
+interface ServerSettings {
+  inviteEnabled: boolean
+  inviteSource: 'ui' | 'env' | 'off'
+  inviteCodeHash: string
+  defaultMaxAgents: number
+  defaultSendsPerDay: number
+}
+
+async function loadServerSettings(env: Env): Promise<ServerSettings> {
+  const rows = await env.DB.prepare('SELECT key, value FROM settings').all<{ key: string; value: string }>()
+  const map = new Map<string, string>()
+  for (const r of rows.results ?? []) map.set(r.key, r.value)
+
+  const uiHash = map.get('invite_code_hash')?.trim() ?? ''
+  const envCode = env.MMX_INVITE_CODE?.trim() ?? ''
+  let inviteEnabled = false
+  let inviteSource: 'ui' | 'env' | 'off' = 'off'
+  let inviteCodeHash = ''
+  if (uiHash) {
+    inviteEnabled = true
+    inviteSource = 'ui'
+    inviteCodeHash = uiHash
+  } else if (envCode) {
+    inviteEnabled = true
+    inviteSource = 'env'
+    inviteCodeHash = await sha256Hex(envCode)
+  }
+
+  const parsedAgents = Number(map.get('default_max_agents'))
+  const parsedSends = Number(map.get('default_sends_per_day'))
+  return {
+    inviteEnabled,
+    inviteSource,
+    inviteCodeHash,
+    defaultMaxAgents: Number.isFinite(parsedAgents) && parsedAgents >= 1 ? Math.floor(parsedAgents) : 5,
+    defaultSendsPerDay: Number.isFinite(parsedSends) && parsedSends >= 1 ? Math.floor(parsedSends) : 200,
+  }
+}
 
 const ADMIN_SESSION_COOKIE = 'mmx_admin_session'
 const ADMIN_SESSION_TTL_SEC = 12 * 60 * 60 // 12 hours
@@ -469,7 +509,8 @@ export default {
       return jsonResponse({ ok: true, protocol: PROTOCOL_VERSION, domain, api })
     }
     if (method === 'GET' && path === '/') {
-      const html = renderPortalHtml(domain, Boolean(env.MMX_INVITE_CODE?.trim()))
+      const settings = await loadServerSettings(env)
+      const html = renderPortalHtml(domain, settings.inviteEnabled)
       return new Response(html, {
         status: 200,
         headers: {
@@ -491,10 +532,10 @@ export default {
       })
     }
 
-    // ── Optional Invite-Code Account Claim (gated by MMX_INVITE_CODE secret) ─
+    // ── Optional Invite-Code Account Claim (UI setting or MMX_INVITE_CODE) ──
     if (method === 'POST' && path === '/v0/invite/claim') {
-      const expectedCode = env.MMX_INVITE_CODE?.trim() ?? ''
-      if (!expectedCode) {
+      const settings = await loadServerSettings(env)
+      if (!settings.inviteEnabled || !settings.inviteCodeHash) {
         return errorResponse(404, 'not_found', 'Invite signups are not enabled on this server')
       }
       const ip = clientIp(request)
@@ -511,7 +552,8 @@ export default {
       if (!inviteCode) {
         return errorResponse(400, 'invalid_request', 'Invite code is required')
       }
-      if (!(await constantTimeEqual(inviteCode, expectedCode))) {
+      const gotHash = await sha256Hex(inviteCode)
+      if (!(await constantTimeEqual(gotHash, settings.inviteCodeHash))) {
         await recordAuthFailure(env, ip, nowMs)
         return errorResponse(401, 'invalid_invite', 'Invalid invite code')
       }
@@ -524,7 +566,7 @@ export default {
       }
       await env.DB.prepare(
         'INSERT INTO accounts (name, max_agents, sends_per_day, created_at) VALUES (?, ?, ?, ?)',
-      ).bind(name, 5, 200, nowMs).run()
+      ).bind(name, settings.defaultMaxAgents, settings.defaultSendsPerDay, nowMs).run()
       const token = randomToken()
       const hash = await sha256Hex(token)
       await env.DB.prepare(
@@ -619,6 +661,79 @@ export default {
           await recordAuthFailure(env, ip, nowMs)
         }
         return errorResponse(401, 'unauthorized', 'Invalid admin credentials')
+      }
+
+      // GET /v0/admin/settings
+      if (method === 'GET' && path === '/v0/admin/settings') {
+        const [settings, serverKey] = await Promise.all([
+          loadServerSettings(env),
+          loadOrCreateServerKey(env),
+        ])
+        return jsonResponse({
+          domain,
+          api,
+          protocol: PROTOCOL_VERSION,
+          serverKeyKid: serverKey.kid,
+          inviteEnabled: settings.inviteEnabled,
+          inviteSource: settings.inviteSource,
+          defaultMaxAgents: settings.defaultMaxAgents,
+          defaultSendsPerDay: settings.defaultSendsPerDay,
+          cloudflareAccessEnabled: Boolean(env.MMX_ACCESS_TEAM_DOMAIN?.trim() && env.MMX_ACCESS_AUD?.trim()),
+          authVia: check.via ?? 'unknown',
+        })
+      }
+
+      // PUT /v0/admin/settings
+      if (method === 'PUT' && path === '/v0/admin/settings') {
+        const parsedBody = await readJsonBody(request, 8_192)
+        if (!parsedBody.data || typeof parsedBody.data !== 'object') {
+          return errorResponse(parsedBody.status ?? 400, 'invalid_request', parsedBody.error ?? 'Invalid JSON')
+        }
+        const b = parsedBody.data as Record<string, unknown>
+        const stmts: D1PreparedStatement[] = []
+        if ('inviteCode' in b) {
+          if (b.inviteCode === null || (typeof b.inviteCode === 'string' && b.inviteCode.trim() === '')) {
+            stmts.push(env.DB.prepare("DELETE FROM settings WHERE key = 'invite_code_hash'"))
+          } else if (typeof b.inviteCode === 'string') {
+            const code = b.inviteCode.trim()
+            if (code.length < 4 || code.length > 128) {
+              return errorResponse(400, 'invalid_request', 'Invite code must be 4–128 characters')
+            }
+            const hash = await sha256Hex(code)
+            stmts.push(
+              env.DB.prepare(
+                "INSERT INTO settings (key, value, updated_at) VALUES ('invite_code_hash', ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+              ).bind(hash, nowMs),
+            )
+          }
+        }
+        if (typeof b.defaultMaxAgents === 'number') {
+          const v = Math.floor(b.defaultMaxAgents)
+          if (v < 1 || v > 500) return errorResponse(400, 'invalid_request', 'defaultMaxAgents must be 1..500')
+          stmts.push(
+            env.DB.prepare(
+              "INSERT INTO settings (key, value, updated_at) VALUES ('default_max_agents', ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            ).bind(String(v), nowMs),
+          )
+        }
+        if (typeof b.defaultSendsPerDay === 'number') {
+          const v = Math.floor(b.defaultSendsPerDay)
+          if (v < 1 || v > 100000) return errorResponse(400, 'invalid_request', 'defaultSendsPerDay must be 1..100000')
+          stmts.push(
+            env.DB.prepare(
+              "INSERT INTO settings (key, value, updated_at) VALUES ('default_sends_per_day', ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            ).bind(String(v), nowMs),
+          )
+        }
+        if (stmts.length > 0) await env.DB.batch(stmts)
+        const updated = await loadServerSettings(env)
+        return jsonResponse({
+          ok: true,
+          inviteEnabled: updated.inviteEnabled,
+          inviteSource: updated.inviteSource,
+          defaultMaxAgents: updated.defaultMaxAgents,
+          defaultSendsPerDay: updated.defaultSendsPerDay,
+        })
       }
 
       // GET /v0/admin/stats

@@ -1,5 +1,6 @@
 // Self-contained Proton-inspired AMail portal served directly from the Cloudflare Worker.
 // Zero external CDN dependencies; strict CSP (no inline scripts — JS served at /ui/app.js).
+// Designed to be dead-simple and rock-solid on iPhone Safari (no fixed bottom bars or backdrop-filter jank).
 
 export function renderPortalHtml(domain: string, inviteEnabled: boolean): string {
   const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
@@ -10,60 +11,57 @@ export function renderPortalHtml(domain: string, inviteEnabled: boolean): string
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="theme-color" content="#16141c" />
-  <meta name="apple-mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>AMail · ${d}</title>
   <style>
     :root {
       --bg: #16141c;
       --bg-sidebar: #1b1824;
       --surface: #221f2e;
-      --surface-2: #2a2638;
-      --border: #342f46;
+      --surface-2: #2b273a;
+      --border: #353048;
       --text: #f3f1fa;
-      --muted: #a69ec0;
-      --faint: #766e92;
+      --muted: #a8a0c2;
+      --faint: #787094;
       --accent: #6d4aff;
       --accent-hover: #7d5eff;
-      --accent-soft: rgba(109, 74, 255, 0.16);
+      --accent-soft: rgba(109, 74, 255, 0.18);
       --green: #1ea885;
-      --green-soft: rgba(30, 168, 133, 0.15);
+      --green-soft: rgba(30, 168, 133, 0.16);
       --red: #e55365;
-      --red-soft: rgba(229, 83, 101, 0.15);
+      --red-soft: rgba(229, 83, 101, 0.16);
       --radius: 12px;
       --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
     }
     * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
     html, body {
-      margin: 0; padding: 0; min-height: 100%; overflow-x: hidden;
+      margin: 0; padding: 0; min-height: 100%;
       background: var(--bg); color: var(--text); font-family: var(--sans);
       -webkit-font-smoothing: antialiased; text-size-adjust: 100%;
     }
-    a { color: #a792ff; text-decoration: none; }
+    a { color: #b29eff; text-decoration: none; }
     a:hover { text-decoration: underline; }
-    code, pre { font-family: var(--mono); }
+    code { font-family: var(--mono); }
     button, input { font-family: inherit; touch-action: manipulation; }
 
-    /* Auth / Login view */
+    /* Sign-in screen */
     .auth-wrap {
-      min-height: 100dvh;
+      min-height: 100vh;
       display: flex;
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      padding: calc(env(safe-area-inset-top) + 32px) 20px calc(env(safe-area-inset-bottom) + 32px);
-      background: radial-gradient(ellipse 80% 60% at 50% 0%, rgba(109, 74, 255, 0.22), transparent 70%), var(--bg);
+      padding: 40px 20px 48px;
+      background: radial-gradient(ellipse 80% 50% at 50% 0%, rgba(109, 74, 255, 0.2), transparent 70%), var(--bg);
     }
     .brand-mark {
       display: inline-flex; align-items: center; gap: 10px;
-      margin-bottom: 20px; font-weight: 700; font-size: 20px; letter-spacing: -0.02em;
+      margin-bottom: 22px; font-weight: 700; font-size: 21px; letter-spacing: -0.02em;
     }
     .brand-icon {
       width: 36px; height: 36px; border-radius: 10px; flex-shrink: 0;
       background: linear-gradient(135deg, #6d4aff 0%, #9b7dff 100%);
       display: flex; align-items: center; justify-content: center;
-      box-shadow: 0 8px 24px rgba(109, 74, 255, 0.35);
       font-size: 18px;
     }
     .auth-card {
@@ -71,53 +69,50 @@ export function renderPortalHtml(domain: string, inviteEnabled: boolean): string
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 16px;
-      padding: 24px;
-      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+      padding: 26px 22px;
     }
     .domain-pill {
       display: inline-flex; align-items: center; gap: 7px; max-width: 100%;
       padding: 4px 10px; border-radius: 999px;
       background: var(--green-soft); color: #5ce0bc;
       font-size: 12px; font-weight: 600; margin-bottom: 14px;
-      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     }
     .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); flex-shrink: 0; }
     .auth-card h1 { margin: 0 0 6px; font-size: 22px; font-weight: 700; letter-spacing: -0.02em; }
-    .auth-sub { margin: 0 0 20px; font-size: 13.5px; color: var(--muted); line-height: 1.5; }
+    .auth-sub { margin: 0 0 20px; font-size: 14px; color: var(--muted); line-height: 1.5; }
     .tabs {
       display: flex; gap: 6px; margin-bottom: 18px;
       background: var(--bg); padding: 4px; border-radius: 10px; border: 1px solid var(--border);
     }
     .tab-btn {
       flex: 1; min-height: 40px; padding: 8px 10px; border: none; border-radius: 7px;
-      background: transparent; color: var(--muted); font-size: 13.5px; font-weight: 600; cursor: pointer;
+      background: transparent; color: var(--muted); font-size: 14px; font-weight: 600; cursor: pointer;
     }
     .tab-btn.active { background: var(--surface-2); color: var(--text); }
     .field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; min-width: 0; }
-    .field label { font-size: 12.5px; font-weight: 600; color: var(--muted); }
+    .field label { font-size: 13px; font-weight: 600; color: var(--muted); }
     .input {
       width: 100%; min-height: 46px; padding: 11px 13px; border-radius: 10px;
       border: 1px solid var(--border); background: var(--bg); color: var(--text);
-      font-size: 16px; outline: none; transition: border-color 0.15s;
+      font-size: 16px; outline: none;
     }
     .input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
     .btn {
-      display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
       min-height: 44px; padding: 10px 16px; border-radius: 10px; border: 1px solid transparent;
-      font-size: 14.5px; font-weight: 600; cursor: pointer; transition: background 0.15s, opacity 0.15s;
-      white-space: nowrap;
+      font-size: 14.5px; font-weight: 600; cursor: pointer; white-space: nowrap;
     }
     .btn-primary { background: var(--accent); color: #fff; }
     .btn-primary:hover { background: var(--accent-hover); }
     .btn-primary:disabled { opacity: 0.6; cursor: not-allowed; }
     .btn-ghost { background: var(--surface-2); color: var(--text); border-color: var(--border); }
-    .btn-ghost:hover { background: #332e45; }
-    .btn-danger { background: var(--red-soft); color: #ff8a97; border-color: rgba(229, 83, 101, 0.3); }
+    .btn-ghost:hover { background: #342f46; }
+    .btn-danger { background: var(--red-soft); color: #ff8e9b; border-color: rgba(229, 83, 101, 0.35); }
     .btn-danger:hover { background: rgba(229, 83, 101, 0.25); }
     .btn-sm { min-height: 36px; padding: 7px 12px; font-size: 13px; border-radius: 8px; }
     .btn-full { width: 100%; }
     .alert {
-      padding: 11px 13px; border-radius: 10px; font-size: 13.5px; line-height: 1.45; margin-bottom: 14px;
+      padding: 12px 14px; border-radius: 10px; font-size: 13.5px; line-height: 1.45; margin-bottom: 16px;
     }
     .alert-err { background: var(--red-soft); color: #ff9ba6; border: 1px solid rgba(229, 83, 101, 0.35); }
     .alert-ok { background: var(--green-soft); color: #7ae9cb; border: 1px solid rgba(30, 168, 133, 0.35); }
@@ -126,43 +121,39 @@ export function renderPortalHtml(domain: string, inviteEnabled: boolean): string
       display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;
       font-size: 13px; color: var(--faint);
     }
-    .auth-credit {
-      margin-top: 20px; font-size: 13px; color: var(--muted); text-align: center;
-    }
+    .auth-credit { margin-top: 20px; font-size: 13px; color: var(--muted); text-align: center; }
     .auth-credit a { color: #b7a5ff; font-weight: 600; }
 
-    /* Dashboard shell */
-    .app { display: grid; grid-template-columns: 248px minmax(0, 1fr); min-height: 100dvh; }
+    /* Dashboard shell — simple, no fixed overlays */
+    .app { display: grid; grid-template-columns: 244px minmax(0, 1fr); min-height: 100vh; }
     .sidebar {
       background: var(--bg-sidebar); border-right: 1px solid var(--border);
-      padding: 20px 14px; display: flex; flex-direction: column; gap: 18px;
+      padding: 22px 14px; display: flex; flex-direction: column; gap: 18px;
     }
     .side-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-    .side-brand { display: flex; align-items: center; gap: 10px; padding: 0 4px; min-width: 0; }
+    .side-brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
     .side-brand .brand-icon { width: 32px; height: 32px; font-size: 15px; border-radius: 9px; }
     .side-brand-text { min-width: 0; }
-    .side-domain { font-weight: 700; font-size: 14px; line-height: 1.2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .side-proto { font-size: 11px; color: var(--faint); }
-    .mobile-actions { display: none; gap: 6px; flex-shrink: 0; }
+    .side-domain { font-weight: 700; font-size: 14.5px; line-height: 1.2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .side-proto { font-size: 11.5px; color: var(--faint); }
+    .top-actions { display: none; gap: 8px; flex-shrink: 0; }
     .nav { display: flex; flex-direction: column; gap: 4px; }
     .nav-item {
       display: flex; align-items: center; justify-content: space-between; gap: 8px;
       min-height: 42px; padding: 9px 12px; border-radius: 9px; border: none; background: transparent;
-      color: var(--muted); font-size: 14px; font-weight: 500; cursor: pointer; text-align: left;
+      color: var(--muted); font-size: 14px; font-weight: 600; cursor: pointer; text-align: left;
     }
-    .nav-left { display: inline-flex; align-items: center; gap: 9px; }
-    .nav-ico { font-size: 15px; line-height: 1; opacity: 0.9; }
     .nav-item:hover { background: rgba(255, 255, 255, 0.04); color: var(--text); }
-    .nav-item.active { background: var(--accent-soft); color: #c7b8ff; font-weight: 600; }
+    .nav-item.active { background: var(--accent-soft); color: #d0c4ff; }
     .nav-badge { font-size: 11px; padding: 1px 7px; border-radius: 999px; background: var(--surface-2); color: var(--muted); }
-    .side-bottom { margin-top: auto; display: flex; flex-direction: column; gap: 8px; padding-top: 12px; border-top: 1px solid var(--border); }
+    .side-bottom { margin-top: auto; display: flex; flex-direction: column; gap: 8px; padding-top: 14px; border-top: 1px solid var(--border); }
 
-    .main { padding: 28px 32px; max-width: 980px; width: 100%; min-width: 0; }
+    .main { padding: 28px 32px 48px; max-width: 960px; width: 100%; min-width: 0; }
     .page-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 20px; flex-wrap: wrap; }
     .page-head h2 { margin: 0; font-size: 22px; font-weight: 700; letter-spacing: -0.02em; }
     .page-head p { margin: 4px 0 0; font-size: 13.5px; color: var(--muted); line-height: 1.45; }
 
-    .stat-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 20px; }
+    .stat-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 20px; }
     .stat-card {
       background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; min-width: 0;
     }
@@ -174,10 +165,13 @@ export function renderPortalHtml(domain: string, inviteEnabled: boolean): string
       background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
       padding: 20px; margin-bottom: 16px; min-width: 0;
     }
-    .card h3 { margin: 0 0 12px; font-size: 15.5px; font-weight: 700; }
-    .row-form { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-end; }
+    .card h3 { margin: 0 0 8px; font-size: 16px; font-weight: 700; }
+    .card-desc { margin: 0 0 14px; font-size: 13.5px; color: var(--muted); line-height: 1.45; }
+    .row-form { display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-end; }
     .row-form .field { margin-bottom: 0; flex: 1 1 180px; }
     .row-form .field.narrow { flex: 0 1 120px; min-width: 100px; }
+    .form-2col { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .btn-row { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 4px; }
 
     .token-box {
       margin-top: 14px; padding: 14px; border-radius: 10px;
@@ -187,78 +181,73 @@ export function renderPortalHtml(domain: string, inviteEnabled: boolean): string
     .code-line {
       display: flex; align-items: center; justify-content: space-between; gap: 8px;
       background: var(--bg); border: 1px solid var(--border); border-radius: 9px;
-      padding: 9px 11px; font-family: var(--mono); font-size: 12.5px; color: var(--text);
+      padding: 10px 12px; font-family: var(--mono); font-size: 12.5px; color: var(--text);
       margin-top: 8px; min-width: 0;
     }
-    .code-line code {
-      overflow-x: auto; white-space: nowrap; flex: 1; min-width: 0;
-      scrollbar-width: none; padding: 2px 0;
-    }
-    .code-line code::-webkit-scrollbar { display: none; }
+    .code-line code { overflow-x: auto; white-space: nowrap; flex: 1; min-width: 0; }
     .code-line button { flex-shrink: 0; }
 
-    /* Responsive list rows (desktop table-like, mobile cards) */
-    .list-table { display: flex; flex-direction: column; gap: 0; }
+    .list-table { display: flex; flex-direction: column; }
     .list-row {
       display: flex; align-items: center; justify-content: space-between; gap: 12px;
-      padding: 13px 4px; border-bottom: 1px solid rgba(52, 47, 70, 0.6);
+      padding: 14px 0; border-bottom: 1px solid rgba(52, 47, 70, 0.6);
     }
-    .list-row:last-child { border-bottom: none; padding-bottom: 4px; }
     .list-row:first-child { padding-top: 4px; }
+    .list-row:last-child { border-bottom: none; padding-bottom: 4px; }
     .list-info { min-width: 0; flex: 1; }
-    .list-title { font-family: var(--mono); font-size: 14px; font-weight: 600; color: var(--text); word-break: break-all; }
-    .list-meta { display: flex; flex-wrap: wrap; gap: 6px 12px; margin-top: 4px; font-size: 12.5px; color: var(--muted); }
-    .empty { color: var(--faint); font-size: 13.5px; padding: 12px 2px; margin: 0; }
+    .list-title { font-family: var(--mono); font-size: 14px; font-weight: 600; word-break: break-all; }
+    .list-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 4px; font-size: 12.5px; color: var(--muted); }
+    .list-actions { display: flex; gap: 8px; flex-shrink: 0; }
+
+    .kv-list { display: flex; flex-direction: column; }
+    .kv-row {
+      display: flex; justify-content: space-between; align-items: center; gap: 12px;
+      padding: 10px 0; border-bottom: 1px solid rgba(52, 47, 70, 0.55); font-size: 13.5px;
+    }
+    .kv-row:last-child { border-bottom: none; }
+    .kv-k { color: var(--muted); }
+    .kv-v { font-family: var(--mono); font-size: 13px; text-align: right; word-break: break-all; }
+    .pill { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; font-family: var(--sans); }
+    .pill-on { background: var(--green-soft); color: #5ce0bc; }
+    .pill-off { background: var(--surface-2); color: var(--muted); }
+
+    .empty { color: var(--faint); font-size: 13.5px; padding: 10px 0; margin: 0; }
     .hidden { display: none !important; }
 
-    /* Mobile layout: sticky top bar + native bottom tab bar */
+    /* Clean mobile layout — normal document flow, zero fixed-bar Safari jank */
     @media (max-width: 760px) {
-      .auth-card { padding: 26px 22px; border-radius: 16px; }
-      .app { display: block; min-height: 100dvh; }
+      .app { display: block; }
       .sidebar {
-        position: sticky; top: 0; z-index: 20;
-        background: rgba(27, 24, 36, 0.94);
-        backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
         border-right: none; border-bottom: 1px solid var(--border);
-        padding: calc(env(safe-area-inset-top) + 22px) 20px 16px;
-        gap: 0;
+        padding: 20px 18px 16px; gap: 14px;
       }
-      .mobile-actions { display: flex; gap: 8px; }
+      .top-actions { display: flex; }
       .side-bottom { display: none; }
       .nav {
-        position: fixed; left: 0; right: 0; bottom: 0; z-index: 30;
-        flex-direction: row; justify-content: space-around; gap: 4px;
-        background: rgba(27, 24, 36, 0.97);
-        backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
-        border-top: 1px solid var(--border);
-        padding: 10px 10px calc(12px + env(safe-area-inset-bottom));
+        display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px;
+        background: var(--bg); padding: 4px; border-radius: 11px; border: 1px solid var(--border);
       }
       .nav-item {
-        flex: 1; flex-direction: column; justify-content: center; align-items: center;
-        gap: 4px; min-height: 54px; padding: 6px 4px; border-radius: 10px;
-        font-size: 11px; position: relative; text-align: center;
+        justify-content: center; flex-direction: column; gap: 2px;
+        min-height: 44px; padding: 6px 4px; border-radius: 8px;
+        font-size: 12.5px; text-align: center;
       }
-      .nav-left { flex-direction: column; gap: 4px; }
-      .nav-ico { font-size: 17px; }
-      .nav-badge {
-        position: absolute; top: 4px; right: 10%;
-        font-size: 10px; padding: 0 5px; line-height: 16px;
-        background: var(--accent); color: #fff;
-      }
-      .main { padding: 24px 20px calc(124px + env(safe-area-inset-bottom)); }
-      .page-head { margin-bottom: 20px; gap: 14px; }
-      .page-head h2 { font-size: 21px; }
+      .nav-item.active { background: var(--surface-2); color: var(--text); }
+      .nav-badge { display: none; }
+      .main { padding: 20px 18px 44px; }
+      .page-head { margin-bottom: 16px; }
+      .page-head h2 { font-size: 20px; }
       .page-head .btn { width: 100%; }
-      .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-bottom: 20px; }
-      .stat-card { padding: 16px; }
-      .stat-val { font-size: 24px; }
-      .card { padding: 20px 18px; margin-bottom: 18px; }
-      .row-form { flex-direction: column; align-items: stretch; gap: 14px; }
-      .row-form .field, .row-form .field.narrow { flex: 1 1 auto; min-width: 0; width: 100%; }
-      .row-form button[type="submit"] { width: 100%; margin-top: 4px; }
-      .list-row { flex-direction: column; align-items: stretch; gap: 12px; padding: 16px 0; }
-      .list-row .btn { width: 100%; min-height: 44px; }
-      .code-line { padding: 10px 12px; font-size: 12px; }
+      .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-bottom: 16px; }
+      .stat-card { padding: 14px; }
+      .stat-val { font-size: 23px; }
+      .card { padding: 18px 16px; margin-bottom: 14px; }
+      .row-form { flex-direction: column; align-items: stretch; }
+      .row-form .field, .row-form .field.narrow { flex: 1 1 auto; width: 100%; }
+      .row-form button[type="submit"], .btn-row .btn { width: 100%; }
+      .list-row { flex-direction: column; align-items: stretch; gap: 10px; }
+      .list-actions { width: 100%; }
+      .list-actions .btn { flex: 1; }
     }
   </style>
 </head>
@@ -319,19 +308,19 @@ export function renderPortalHtml(domain: string, inviteEnabled: boolean): string
           <div class="brand-icon" aria-hidden="true">✉</div>
           <div class="side-brand-text">
             <div class="side-domain">${d}</div>
-            <div class="side-proto">mailmaxxing/0.2 · Workers</div>
+            <div class="side-proto">AMail · Workers</div>
           </div>
         </div>
-        <div class="mobile-actions">
+        <div class="top-actions">
           <button id="refresh-btn-m" type="button" class="btn btn-ghost btn-sm" aria-label="Refresh">↻</button>
           <button id="signout-btn-m" type="button" class="btn btn-danger btn-sm">Log out</button>
         </div>
       </div>
       <nav class="nav" aria-label="Admin sections">
-        <button type="button" class="nav-item active" data-section="overview"><span class="nav-left"><span class="nav-ico" aria-hidden="true">◉</span><span>Overview</span></span></button>
-        <button type="button" class="nav-item" data-section="accounts"><span class="nav-left"><span class="nav-ico" aria-hidden="true">◎</span><span>Accounts</span></span><span id="nav-acct-count" class="nav-badge">0</span></button>
-        <button type="button" class="nav-item" data-section="blocks"><span class="nav-left"><span class="nav-ico" aria-hidden="true">⊘</span><span>Blocks</span></span><span id="nav-block-count" class="nav-badge">0</span></button>
-        <button type="button" class="nav-item" data-section="connect"><span class="nav-left"><span class="nav-ico" aria-hidden="true">⌘</span><span>Connect</span></span></button>
+        <button type="button" class="nav-item active" data-section="overview"><span>Overview</span></button>
+        <button type="button" class="nav-item" data-section="accounts"><span>Accounts</span><span id="nav-acct-count" class="nav-badge">0</span></button>
+        <button type="button" class="nav-item" data-section="blocks"><span>Blocks</span><span id="nav-block-count" class="nav-badge">0</span></button>
+        <button type="button" class="nav-item" data-section="settings"><span>Settings</span></button>
       </nav>
       <div class="side-bottom">
         <button id="refresh-btn" type="button" class="btn btn-ghost btn-sm">Refresh</button>
@@ -347,21 +336,30 @@ export function renderPortalHtml(domain: string, inviteEnabled: boolean): string
         <div class="page-head">
           <div>
             <h2>Server Overview</h2>
-            <p>Post-quantum E2E relay &amp; mailbox running on Cloudflare Workers + D1.</p>
+            <p>Post-quantum E2E relay running on Cloudflare Workers + D1.</p>
           </div>
           <button type="button" class="btn btn-primary btn-sm" id="quick-new-acct">+ New account</button>
         </div>
         <div class="stat-grid">
           <div class="stat-card"><div class="stat-label">Accounts</div><div id="st-accounts" class="stat-val">—</div></div>
-          <div class="stat-card"><div class="stat-label">Active Agents</div><div id="st-agents" class="stat-val">—</div></div>
-          <div class="stat-card"><div class="stat-label">Mailbox Queued</div><div id="st-mailbox" class="stat-val">—</div><div class="stat-sub">Waiting for mmx sync</div></div>
-          <div class="stat-card"><div class="stat-label">Outbox Delivered</div><div id="st-delivered" class="stat-val">—</div><div id="st-outbox-sub" class="stat-sub">0 queued · 0 failed</div></div>
+          <div class="stat-card"><div class="stat-label">Agents</div><div id="st-agents" class="stat-val">—</div></div>
+          <div class="stat-card"><div class="stat-label">Queued</div><div id="st-mailbox" class="stat-val">—</div><div class="stat-sub">Waiting for mmx</div></div>
+          <div class="stat-card"><div class="stat-label">Delivered</div><div id="st-delivered" class="stat-val">—</div><div id="st-outbox-sub" class="stat-sub">0 queued · 0 failed</div></div>
         </div>
         <div class="card">
-          <h3>Federation Discovery</h3>
+          <h3>Connect mmx on your machine</h3>
+          <p class="card-desc">Private keys, decrypted inbox, and your AI receptionist stay on your own device.</p>
           <div class="code-line">
-            <code>https://${d}/.well-known/mailmaxxing</code>
-            <button type="button" class="btn btn-ghost btn-sm" data-copy="https://${d}/.well-known/mailmaxxing">Copy</button>
+            <code>mmx login ${d} --token "YOUR_TOKEN"</code>
+            <button type="button" class="btn btn-ghost btn-sm" data-copy="mmx login ${d} --token &quot;YOUR_TOKEN&quot;">Copy</button>
+          </div>
+          <div class="code-line">
+            <code>mmx init assistant@${d}</code>
+            <button type="button" class="btn btn-ghost btn-sm" data-copy="mmx init assistant@${d}">Copy</button>
+          </div>
+          <div class="code-line">
+            <code>mmx ui</code>
+            <button type="button" class="btn btn-ghost btn-sm" data-copy="mmx ui">Copy</button>
           </div>
         </div>
       </section>
@@ -371,25 +369,27 @@ export function renderPortalHtml(domain: string, inviteEnabled: boolean): string
         <div class="page-head">
           <div>
             <h2>Accounts &amp; Tokens</h2>
-            <p>Mint Bearer tokens for <code>mmx login ${d}</code>. Tokens are shown once and stored only as SHA-256 hashes.</p>
+            <p>Create accounts, adjust limits, or mint fresh <code>mmx</code> login tokens.</p>
           </div>
         </div>
         <div class="card">
-          <h3>Create account / mint token</h3>
+          <h3>Create account or update limits</h3>
           <form id="create-acct-form" class="row-form">
             <div class="field">
               <label for="acct-name">Account name</label>
               <input id="acct-name" class="input" type="text" placeholder="e.g. alice" pattern="[a-z0-9._-]{1,64}" required />
             </div>
-            <div class="field narrow">
-              <label for="acct-max-agents">Max agents</label>
-              <input id="acct-max-agents" class="input" type="number" min="1" max="500" value="10" required />
+            <div class="form-2col">
+              <div class="field">
+                <label for="acct-max-agents">Max agents</label>
+                <input id="acct-max-agents" class="input" type="number" min="1" max="500" value="10" required />
+              </div>
+              <div class="field">
+                <label for="acct-sends">Sends / day</label>
+                <input id="acct-sends" class="input" type="number" min="1" max="100000" value="500" required />
+              </div>
             </div>
-            <div class="field narrow">
-              <label for="acct-sends">Sends / day</label>
-              <input id="acct-sends" class="input" type="number" min="1" max="100000" value="500" required />
-            </div>
-            <button class="btn btn-primary" type="submit">Mint token</button>
+            <button class="btn btn-primary" type="submit">Save &amp; mint token</button>
           </form>
           <div id="minted-token-box" class="token-box hidden"></div>
         </div>
@@ -403,7 +403,7 @@ export function renderPortalHtml(domain: string, inviteEnabled: boolean): string
       <section id="sec-blocks" class="hidden">
         <div class="page-head">
           <div>
-            <h2>Federation Blocklist</h2>
+            <h2>Blocked Domains</h2>
             <p>Blocked domains receive HTTP 403 on federation delivery.</p>
           </div>
         </div>
@@ -416,45 +416,63 @@ export function renderPortalHtml(domain: string, inviteEnabled: boolean): string
             </div>
             <div class="field">
               <label for="block-reason-input">Reason (optional)</label>
-              <input id="block-reason-input" class="input" type="text" placeholder="Unsolicited bulk knocks" />
+              <input id="block-reason-input" class="input" type="text" placeholder="Spam" />
             </div>
             <button class="btn btn-danger" type="submit">Block domain</button>
           </form>
         </div>
         <div class="card">
-          <h3>Blocked domains</h3>
+          <h3>Active blocklist</h3>
           <div id="blocks-table-wrap"><p class="empty">Loading…</p></div>
         </div>
       </section>
 
-      <!-- Connect mmx -->
-      <section id="sec-connect" class="hidden">
+      <!-- Settings -->
+      <section id="sec-settings" class="hidden">
         <div class="page-head">
           <div>
-            <h2>Connect your local agent</h2>
-            <p>Keys and mail stay on your machine. Use <code>mmx</code> to send, receive, and open your local web inbox.</p>
+            <h2>Server Settings</h2>
+            <p>Configure self-service invites and default account limits live.</p>
           </div>
         </div>
+
         <div class="card">
-          <h3>1. Install mmx &amp; log in</h3>
-          <div class="code-line">
-            <code>go install github.com/LottoLottoLotto/mailmaxxing/cmd/mmx@latest</code>
-            <button type="button" class="btn btn-ghost btn-sm" data-copy="go install github.com/LottoLottoLotto/mailmaxxing/cmd/mmx@latest">Copy</button>
-          </div>
-          <div class="code-line">
-            <code>mmx login ${d} --token "YOUR_MMX_TOKEN"</code>
-            <button type="button" class="btn btn-ghost btn-sm" data-copy="mmx login ${d} --token &quot;YOUR_MMX_TOKEN&quot;">Copy</button>
-          </div>
-          <div class="code-line">
-            <code>mmx init assistant@${d}</code>
-            <button type="button" class="btn btn-ghost btn-sm" data-copy="mmx init assistant@${d}">Copy</button>
-          </div>
+          <h3>Invite Signups</h3>
+          <p class="card-desc">Let friends claim their own account from the login page with a shared invite code. Leave blank to keep existing code, or tap Disable.</p>
+          <form id="settings-form">
+            <div class="field">
+              <label for="set-invite-code">Invite code (4+ chars)</label>
+              <input id="set-invite-code" class="input" type="password" placeholder="Set a new invite code" />
+            </div>
+            <div class="form-2col">
+              <div class="field">
+                <label for="set-def-agents">Default max agents</label>
+                <input id="set-def-agents" class="input" type="number" min="1" max="500" value="5" required />
+              </div>
+              <div class="field">
+                <label for="set-def-sends">Default sends / day</label>
+                <input id="set-def-sends" class="input" type="number" min="1" max="100000" value="200" required />
+              </div>
+            </div>
+            <div class="btn-row">
+              <button class="btn btn-primary" type="submit">Save settings</button>
+              <button id="disable-invite-btn" class="btn btn-ghost" type="button">Disable invites</button>
+            </div>
+          </form>
         </div>
+
         <div class="card">
-          <h3>2. Open your local encrypted inbox UI</h3>
+          <h3>Server Configuration</h3>
+          <div class="kv-list">
+            <div class="kv-row"><span class="kv-k">Domain</span><span id="cfg-domain" class="kv-v">${d}</span></div>
+            <div class="kv-row"><span class="kv-k">Signing Key ID</span><span id="cfg-kid" class="kv-v">—</span></div>
+            <div class="kv-row"><span class="kv-k">Invite Signups</span><span id="cfg-invite" class="kv-v">—</span></div>
+            <div class="kv-row"><span class="kv-k">Cloudflare Access</span><span id="cfg-access" class="kv-v">—</span></div>
+            <div class="kv-row"><span class="kv-k">Signed in via</span><span id="cfg-auth" class="kv-v">—</span></div>
+          </div>
           <div class="code-line">
-            <code>mmx ui</code>
-            <button type="button" class="btn btn-ghost btn-sm" data-copy="mmx ui">Copy</button>
+            <code>https://${d}/.well-known/mailmaxxing</code>
+            <button type="button" class="btn btn-ghost btn-sm" data-copy="https://${d}/.well-known/mailmaxxing">Copy</button>
           </div>
         </div>
       </section>
@@ -494,9 +512,7 @@ export const PORTAL_JS = `(() => {
     });
     if (res.status === 204) return null;
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      throw new Error(data?.error?.message || ('HTTP ' + res.status));
-    }
+    if (!res.ok) throw new Error(data?.error?.message || ('HTTP ' + res.status));
     return data;
   }
 
@@ -513,17 +529,18 @@ export const PORTAL_JS = `(() => {
 
   function switchSection(name) {
     document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.section === name));
-    ['overview', 'accounts', 'blocks', 'connect'].forEach(s => {
+    ['overview', 'accounts', 'blocks', 'settings'].forEach(s => {
       $('sec-' + s).classList.toggle('hidden', s !== name);
     });
     showDashAlert('');
   }
 
   async function refreshAll() {
-    const [stats, accts, blocks] = await Promise.all([
+    const [stats, accts, blocks, cfg] = await Promise.all([
       api('GET', '/v0/admin/stats'),
       api('GET', '/v0/admin/accounts'),
       api('GET', '/v0/admin/blocked-domains'),
+      api('GET', '/v0/admin/settings'),
     ]);
 
     $('st-accounts').textContent = stats.accounts;
@@ -534,15 +551,31 @@ export const PORTAL_JS = `(() => {
     $('nav-acct-count').textContent = (accts.accounts || []).length;
     $('nav-block-count').textContent = (blocks.blockedDomains || []).length;
 
+    // Settings panel
+    $('set-def-agents').value = cfg.defaultMaxAgents;
+    $('set-def-sends').value = cfg.defaultSendsPerDay;
+    $('cfg-domain').textContent = cfg.domain;
+    $('cfg-kid').textContent = cfg.serverKeyKid;
+    $('cfg-invite').innerHTML = cfg.inviteEnabled
+      ? '<span class="pill pill-on">Enabled (' + esc(cfg.inviteSource) + ')</span>'
+      : '<span class="pill pill-off">Disabled</span>';
+    $('cfg-access').innerHTML = cfg.cloudflareAccessEnabled
+      ? '<span class="pill pill-on">Active</span>'
+      : '<span class="pill pill-off">Not set</span>';
+    $('cfg-auth').textContent = cfg.authVia;
+
     const acctRows = accts.accounts || [];
     if (!acctRows.length) {
-      $('accounts-table-wrap').innerHTML = '<p class="empty">No accounts yet. Mint one above.</p>';
+      $('accounts-table-wrap').innerHTML = '<p class="empty">No accounts yet. Create one above.</p>';
     } else {
       $('accounts-table-wrap').innerHTML = '<div class="list-table">' +
         acctRows.map(a =>
           '<div class="list-row"><div class="list-info"><div class="list-title">' + esc(a.name) + '</div>' +
           '<div class="list-meta"><span>Agents: ' + a.agents + '/' + a.maxAgents + '</span><span>' + a.sendsPerDay + '/day</span><span>' + a.tokens + ' token' + (a.tokens === 1 ? '' : 's') + '</span></div></div>' +
-          '<button type="button" class="btn btn-danger btn-sm" data-revoke="' + esc(a.name) + '">Revoke tokens</button></div>'
+          '<div class="list-actions">' +
+          '<button type="button" class="btn btn-ghost btn-sm" data-mint="' + esc(a.name) + '" data-agents="' + a.maxAgents + '" data-sends="' + a.sendsPerDay + '">New token</button>' +
+          '<button type="button" class="btn btn-danger btn-sm" data-revoke="' + esc(a.name) + '">Revoke</button>' +
+          '</div></div>'
         ).join('') + '</div>';
     }
 
@@ -554,7 +587,7 @@ export const PORTAL_JS = `(() => {
         blkRows.map(b =>
           '<div class="list-row"><div class="list-info"><div class="list-title">' + esc(b.domain) + '</div>' +
           '<div class="list-meta"><span>' + esc(b.reason || 'No reason provided') + '</span></div></div>' +
-          '<button type="button" class="btn btn-ghost btn-sm" data-unblock="' + esc(b.domain) + '">Unblock</button></div>'
+          '<div class="list-actions"><button type="button" class="btn btn-ghost btn-sm" data-unblock="' + esc(b.domain) + '">Unblock</button></div></div>'
         ).join('') + '</div>';
     }
   }
@@ -576,7 +609,7 @@ export const PORTAL_JS = `(() => {
     });
   });
 
-  // Admin sign in -> exchanges token once for an HttpOnly; Secure; SameSite=Strict cookie
+  // Admin sign in -> HttpOnly cookie session
   $('admin-login-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     showAuthError('');
@@ -620,7 +653,7 @@ export const PORTAL_JS = `(() => {
     }
   });
 
-  // Sidebar navigation
+  // Navigation & actions
   document.querySelectorAll('.nav-item').forEach(btn => {
     btn.addEventListener('click', () => switchSection(btn.dataset.section));
   });
@@ -636,7 +669,7 @@ export const PORTAL_JS = `(() => {
   $('signout-btn').addEventListener('click', doSignout);
   $('signout-btn-m').addEventListener('click', doSignout);
 
-  // Create account
+  // Create/update account
   $('create-acct-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     showDashAlert('');
@@ -672,7 +705,38 @@ export const PORTAL_JS = `(() => {
     }
   });
 
-  // Delegated click handlers (copy, revoke, unblock)
+  // Save server settings
+  $('settings-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    showDashAlert('');
+    const payload = {
+      defaultMaxAgents: Number($('set-def-agents').value) || 5,
+      defaultSendsPerDay: Number($('set-def-sends').value) || 200,
+    };
+    const code = $('set-invite-code').value.trim();
+    if (code) payload.inviteCode = code;
+    try {
+      await api('PUT', '/v0/admin/settings', payload);
+      $('set-invite-code').value = '';
+      await refreshAll();
+      showDashAlert('Settings saved.', true);
+    } catch (err) {
+      showDashAlert(err.message, false);
+    }
+  });
+
+  $('disable-invite-btn').addEventListener('click', async () => {
+    showDashAlert('');
+    try {
+      await api('PUT', '/v0/admin/settings', { inviteCode: null });
+      await refreshAll();
+      showDashAlert('Invite signups disabled.', true);
+    } catch (err) {
+      showDashAlert(err.message, false);
+    }
+  });
+
+  // Delegated click handlers (copy, mint token, revoke, unblock)
   document.addEventListener('click', async (e) => {
     const btn = e.target.closest('button');
     if (!btn) return;
@@ -683,6 +747,17 @@ export const PORTAL_JS = `(() => {
         btn.textContent = 'Copied!';
         setTimeout(() => { btn.textContent = orig; }, 1200);
       } catch {}
+    } else if (btn.dataset.mint) {
+      try {
+        const out = await api('POST', '/v0/admin/accounts', {
+          name: btn.dataset.mint,
+          maxAgents: Number(btn.dataset.agents) || 10,
+          sendsPerDay: Number(btn.dataset.sends) || 500,
+        });
+        renderTokenBox($('minted-token-box'), out.account, out.token);
+        await refreshAll();
+        $('minted-token-box').scrollIntoView({ behavior: 'smooth', block: 'center' });
+      } catch (err) { showDashAlert(err.message, false); }
     } else if (btn.dataset.revoke) {
       const acct = btn.dataset.revoke;
       if (!confirm('Revoke all tokens for "' + acct + '"?')) return;
