@@ -257,7 +257,13 @@ that decrypted and passed the content rules.
 
 ### Choosing a receptionist
 
-Use a receptionist of around 4B parameters or more (for example Qwen3-4B or Qwen3-8B with thinking
+For a drop-in, security-tested receptionist, use
+**[Lottolabs/amail-receptionist-gemma4-12b](https://huggingface.co/Lottolabs/amail-receptionist-gemma4-12b)**
+(Apache 2.0, Gemma 4 12B IT fine-tuned with SFT + GRPO specifically for `mmx`'s triage schema and
+prompt-injection defenses — published as 16-bit Safetensors so you can quantize to GGUF, MLX, AWQ,
+or FP8 for your hardware).
+
+Otherwise, use a model of around 4B parameters or more (for example Qwen3-4B or Qwen3-8B with thinking
 turned off). In testing, Qwen3-0.6B routed plain questions well and could not be talked into
 anything the route cap did not allow, but it misrouted requests: it filed "book a call" or "send
 $50" as questions and routed them to `answer` instead of `escalate`. The answer rules kept those
