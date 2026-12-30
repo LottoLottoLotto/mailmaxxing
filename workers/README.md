@@ -25,9 +25,7 @@ Verified against the full **`mmx-conformance`** suite (**88/88 checks passing**,
 | --- | --- |
 | **D1 Database (`DB`)** | Leave on **Automatic** (Cloudflare provisions a new `mailmaxxing` D1 database for you; tables auto-create on the first request). |
 | **Enable read replication** | Leave **unchecked**. |
-| **`MMX_DOMAIN`** | Your domain (e.g. `yourdomain.com`), or **leave blank** to auto-detect from the request's `Host` header (works on `*.workers.dev` or a custom domain). |
-| **`MMX_API_URL`** | Leave **blank** (defaults to `https://{MMX_DOMAIN}`). Only set this if your API lives on a different host/path. |
-| **`MMX_INSECURE_HTTP_DOMAINS`** | Leave **blank** (local development only). |
+| **`MMX_DOMAIN`** | Your domain (e.g. `yourdomain.com`). |
 | **Build command** | Leave **blank** (Wrangler bundles `src/index.ts` automatically). |
 
 3. Click **Deploy**.

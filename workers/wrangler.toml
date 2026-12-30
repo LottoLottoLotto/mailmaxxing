@@ -4,14 +4,7 @@ compatibility_date = "2025-04-01"
 
 [vars]
 # Set this to your domain (e.g. "yourdomain.com").
-# If empty, the Worker infers it from the request's Host header.
 MMX_DOMAIN = ""
-# Optional: override the public API base URL advertised in /.well-known/mailmaxxing.
-# Defaults to "https://{MMX_DOMAIN}" (or request origin in local dev).
-MMX_API_URL = ""
-# Development only: comma-separated domains reachable over plain HTTP.
-# Never set this in production.
-MMX_INSECURE_HTTP_DOMAINS = ""
 
 [[d1_databases]]
 binding = "DB"
