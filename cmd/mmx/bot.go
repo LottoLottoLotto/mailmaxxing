@@ -89,12 +89,21 @@ func (c *cli) botInit(ctx context.Context, args []string) error {
 	ansModel := f.String("answer", "", "answer model ID (defaults to receptionist model if omitted)")
 	apiKeyEnv := f.String("api-key-env", "", "optional env var name holding the API key (e.g. MMX_RECEPTION_KEY)")
 	defRoute := f.String("default-route", mailbot.RouteNotify, "default route for new contacts (notify|answer|escalate)")
+	style := f.String("style", "", "answer response style preset (concise|professional|friendly|bulleted|technical)")
+	recPrompt := f.String("receptionist-prompt", "", "optional extra triage instructions for the receptionist")
+	ansPrompt := f.String("answer-prompt", "", "optional system prompt for the inbox answer model")
+	userName := f.String("user-name", "", "your name (shared with receptionist and answer model)")
+	userRole := f.String("user-role", "", "your role (e.g. Founder, Engineer)")
+	userBio := f.String("user-bio", "", "short bio / operator context")
 	force := f.Bool("force", false, "overwrite existing mailbot.json")
 	if err := c.parse(f, args, 0, 0); err != nil {
 		return err
 	}
 	if !mailbot.ValidRoute(*defRoute) {
 		return fmt.Errorf("default-route must be notify, answer or escalate, not %q", *defRoute)
+	}
+	if !mailbot.ValidResponseStyle(*style) {
+		return fmt.Errorf("style must be concise, professional, friendly, bulleted or technical, not %q", *style)
 	}
 
 	path := filepath.Join(c.home.Dir, "mailbot.json")
@@ -146,13 +155,24 @@ func (c *cli) botInit(ctx context.Context, args []string) error {
 		chosenAns = pickAnswerModel(models, chosenRec)
 	}
 
+	var profile *mailbot.UserProfile
+	if strings.TrimSpace(*userName) != "" || strings.TrimSpace(*userRole) != "" || strings.TrimSpace(*userBio) != "" {
+		profile = &mailbot.UserProfile{
+			Name: strings.TrimSpace(*userName),
+			Role: strings.TrimSpace(*userRole),
+			Bio:  strings.TrimSpace(*userBio),
+		}
+	}
+
 	cfg := mailbot.Config{
 		DefaultRoute: *defRoute,
+		UserProfile:  profile,
 		Receptionist: &mailbot.ModelConfig{
 			URL:            resolvedURL,
 			Model:          chosenRec,
 			APIKeyEnv:      strings.TrimSpace(*apiKeyEnv),
 			TimeoutSeconds: 20,
+			SystemPrompt:   strings.TrimSpace(*recPrompt),
 		},
 		Answer: &mailbot.AnswerConfig{
 			ModelConfig: mailbot.ModelConfig{
@@ -160,8 +180,10 @@ func (c *cli) botInit(ctx context.Context, args []string) error {
 				Model:          chosenAns,
 				APIKeyEnv:      strings.TrimSpace(*apiKeyEnv),
 				TimeoutSeconds: 120,
+				SystemPrompt:   strings.TrimSpace(*ansPrompt),
 			},
-			MaxTokens: 1024,
+			ResponseStyle: strings.TrimSpace(*style),
+			MaxTokens:     1024,
 		},
 	}
 

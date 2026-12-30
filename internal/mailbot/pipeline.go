@@ -340,7 +340,7 @@ func (b *Bot) route(ctx context.Context, j *job) (Entry, *Sent, error) {
 	route := j.max
 	var triage *Triage
 	if r := b.Config.Receptionist; r != nil {
-		t, err := classify(ctx, b.models(), r, env.From, msg.Text())
+		t, err := classify(ctx, b.models(), r, b.Config.UserProfile, env.From, msg.Text())
 		if err != nil {
 			return notify("receptionist failed: " + err.Error())
 		}
@@ -393,7 +393,7 @@ func (b *Bot) answer(ctx context.Context, j *job, t *Triage) (Sent, error) {
 		return Sent{}, errors.New("no receptionist summary, and the contact's text may not go to the model (route --raw)")
 	}
 	env, msg := j.d.env, j.d.content
-	msgs, err := answerPrompt(cfg, env.From, t, msg.Text(), j.contact.RawToModel)
+	msgs, err := answerPrompt(cfg, b.Config.UserProfile, env.From, t, msg.Text(), j.contact.RawToModel)
 	if err != nil {
 		return Sent{}, err
 	}
