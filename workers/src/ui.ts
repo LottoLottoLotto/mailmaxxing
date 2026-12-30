@@ -153,7 +153,7 @@ export function renderPortalHtml(domain: string, inviteEnabled: boolean): string
     .page-head h2 { margin: 0; font-size: 22px; font-weight: 700; letter-spacing: -0.02em; }
     .page-head p { margin: 4px 0 0; font-size: 13.5px; color: var(--muted); line-height: 1.45; }
 
-    .stat-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 20px; }
+    .stat-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-bottom: 20px; }
     .stat-card {
       background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; min-width: 0;
     }
@@ -209,6 +209,8 @@ export function renderPortalHtml(domain: string, inviteEnabled: boolean): string
     .kv-v { font-family: var(--mono); font-size: 13px; text-align: right; word-break: break-all; }
     .pill { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; font-family: var(--sans); }
     .pill-on { background: var(--green-soft); color: #5ce0bc; }
+    .pill-warn { background: rgba(245, 158, 11, 0.18); color: #fbbf24; }
+    .pill-err { background: var(--red-soft); color: #ff8e9b; }
     .pill-off { background: var(--surface-2); color: var(--muted); }
 
     .empty { color: var(--faint); font-size: 13.5px; padding: 10px 0; margin: 0; }
@@ -317,7 +319,7 @@ export function renderPortalHtml(domain: string, inviteEnabled: boolean): string
         </div>
       </div>
       <nav class="nav" aria-label="Admin sections">
-        <button type="button" class="nav-item active" data-section="overview"><span>Overview</span></button>
+        <button type="button" class="nav-item active" data-section="stats"><span>Stats</span></button>
         <button type="button" class="nav-item" data-section="accounts"><span>Accounts</span><span id="nav-acct-count" class="nav-badge">0</span></button>
         <button type="button" class="nav-item" data-section="blocks"><span>Blocks</span><span id="nav-block-count" class="nav-badge">0</span></button>
         <button type="button" class="nav-item" data-section="settings"><span>Settings</span></button>
@@ -331,20 +333,30 @@ export function renderPortalHtml(domain: string, inviteEnabled: boolean): string
     <main class="main">
       <div id="dash-alert" class="alert hidden"></div>
 
-      <!-- Overview -->
-      <section id="sec-overview">
+      <!-- Stats -->
+      <section id="sec-stats">
         <div class="page-head">
           <div>
-            <h2>Server Overview</h2>
-            <p>Post-quantum E2E relay running on Cloudflare Workers + D1.</p>
+            <h2>Server Stats</h2>
+            <p>Live traffic, active agents, and federated delivery status.</p>
           </div>
           <button type="button" class="btn btn-primary btn-sm" id="quick-new-acct">+ New account</button>
         </div>
         <div class="stat-grid">
           <div class="stat-card"><div class="stat-label">Accounts</div><div id="st-accounts" class="stat-val">—</div></div>
-          <div class="stat-card"><div class="stat-label">Agents</div><div id="st-agents" class="stat-val">—</div></div>
-          <div class="stat-card"><div class="stat-label">Queued</div><div id="st-mailbox" class="stat-val">—</div><div class="stat-sub">Waiting for mmx</div></div>
-          <div class="stat-card"><div class="stat-label">Delivered</div><div id="st-delivered" class="stat-val">—</div><div id="st-outbox-sub" class="stat-sub">0 queued · 0 failed</div></div>
+          <div class="stat-card"><div class="stat-label">Active Agents</div><div id="st-agents" class="stat-val">—</div></div>
+          <div class="stat-card"><div class="stat-label">Sends (24h)</div><div id="st-sends24h" class="stat-val">—</div></div>
+          <div class="stat-card"><div class="stat-label">Mailbox Queued</div><div id="st-mailbox" class="stat-val">—</div><div class="stat-sub">Waiting for mmx</div></div>
+          <div class="stat-card"><div class="stat-label">Outbox Delivered</div><div id="st-delivered" class="stat-val">—</div></div>
+          <div class="stat-card"><div class="stat-label">Queued / Failed</div><div id="st-outbox-other" class="stat-val">—</div><div id="st-outbox-sub" class="stat-sub">0 queued · 0 failed</div></div>
+        </div>
+        <div class="card">
+          <h3>Active Agents</h3>
+          <div id="agents-list-wrap"><p class="empty">Loading…</p></div>
+        </div>
+        <div class="card">
+          <h3>Recent Outbox Deliveries</h3>
+          <div id="outbox-list-wrap"><p class="empty">Loading…</p></div>
         </div>
         <div class="card">
           <h3>Connect mmx on your machine</h3>
@@ -529,10 +541,19 @@ export const PORTAL_JS = `(() => {
 
   function switchSection(name) {
     document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.section === name));
-    ['overview', 'accounts', 'blocks', 'settings'].forEach(s => {
+    ['stats', 'accounts', 'blocks', 'settings'].forEach(s => {
       $('sec-' + s).classList.toggle('hidden', s !== name);
     });
     showDashAlert('');
+  }
+
+  function relTime(iso) {
+    if (!iso) return '';
+    const diff = Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 1000));
+    if (diff < 60) return diff + 's ago';
+    if (diff < 3600) return Math.floor(diff / 60) + 'm ago';
+    if (diff < 86400) return Math.floor(diff / 3600) + 'h ago';
+    return Math.floor(diff / 86400) + 'd ago';
   }
 
   async function refreshAll() {
@@ -545,11 +566,39 @@ export const PORTAL_JS = `(() => {
 
     $('st-accounts').textContent = stats.accounts;
     $('st-agents').textContent = stats.agents;
+    $('st-sends24h').textContent = stats.sendsLast24h ?? 0;
     $('st-mailbox').textContent = stats.mailboxItems;
     $('st-delivered').textContent = stats.outbox.delivered;
+    $('st-outbox-other').textContent = (stats.outbox.queued || 0) + ' / ' + (stats.outbox.failed || 0);
     $('st-outbox-sub').textContent = stats.outbox.queued + ' queued · ' + stats.outbox.failed + ' failed';
     $('nav-acct-count').textContent = (accts.accounts || []).length;
     $('nav-block-count').textContent = (blocks.blockedDomains || []).length;
+
+    const agentRows = stats.activeAgents || [];
+    if (!agentRows.length) {
+      $('agents-list-wrap').innerHTML = '<p class="empty">No agents registered yet.</p>';
+    } else {
+      $('agents-list-wrap').innerHTML = '<div class="list-table">' +
+        agentRows.map(a =>
+          '<div class="list-row"><div class="list-info"><div class="list-title">' + esc(a.address) + '</div>' +
+          '<div class="list-meta"><span>Account: ' + esc(a.account) + '</span><span>' + relTime(a.createdAt) + '</span></div></div>' +
+          '<span class="pill ' + (a.hasEncKey ? 'pill-on' : 'pill-off') + '">' + (a.hasEncKey ? 'X-Wing E2E' : 'Sign only') + '</span></div>'
+        ).join('') + '</div>';
+    }
+
+    const outRows = stats.recentOutbox || [];
+    if (!outRows.length) {
+      $('outbox-list-wrap').innerHTML = '<p class="empty">No outbound deliveries yet.</p>';
+    } else {
+      $('outbox-list-wrap').innerHTML = '<div class="list-table">' +
+        outRows.map(o => {
+          const cls = o.status === 'delivered' ? 'pill-on' : (o.status === 'queued' ? 'pill-warn' : 'pill-err');
+          const errNote = o.lastError ? ' · ' + esc(o.lastError) : '';
+          return '<div class="list-row"><div class="list-info"><div class="list-title">' + esc(o.from) + ' → ' + esc(o.to) + '</div>' +
+            '<div class="list-meta"><span>' + esc(o.kind) + '</span><span>' + relTime(o.updatedAt) + errNote + '</span></div></div>' +
+            '<span class="pill ' + cls + '">' + esc(o.status) + '</span></div>';
+        }).join('') + '</div>';
+    }
 
     // Settings panel
     $('set-def-agents').value = cfg.defaultMaxAgents;

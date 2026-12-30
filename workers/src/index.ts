@@ -738,7 +738,19 @@ export default {
 
       // GET /v0/admin/stats
       if (method === 'GET' && path === '/v0/admin/stats') {
-        const [accounts, agents, mailbox, outQueued, outDelivered, outFailed, blocked] = await Promise.all([
+        const dayAgo = nowMs - 24 * 60 * 60 * 1000
+        const [
+          accounts,
+          agents,
+          mailbox,
+          outQueued,
+          outDelivered,
+          outFailed,
+          blocked,
+          sends24h,
+          agentRows,
+          recentOutboxRows,
+        ] = await Promise.all([
           env.DB.prepare('SELECT COUNT(*) AS c FROM accounts').first<{ c: number }>(),
           env.DB.prepare('SELECT COUNT(*) AS c FROM agents WHERE deleted_at IS NULL').first<{ c: number }>(),
           env.DB.prepare('SELECT COUNT(*) AS c FROM mailbox WHERE expires_at > ?').bind(nowMs).first<{ c: number }>(),
@@ -746,6 +758,13 @@ export default {
           env.DB.prepare("SELECT COUNT(*) AS c FROM outbox WHERE status = 'delivered'").first<{ c: number }>(),
           env.DB.prepare("SELECT COUNT(*) AS c FROM outbox WHERE status = 'failed'").first<{ c: number }>(),
           env.DB.prepare('SELECT COUNT(*) AS c FROM blocked_domains').first<{ c: number }>(),
+          env.DB.prepare('SELECT COUNT(*) AS c FROM send_log WHERE sent_at > ?').bind(dayAgo).first<{ c: number }>(),
+          env.DB.prepare(
+            'SELECT name, account, enc_key, created_at FROM agents WHERE deleted_at IS NULL ORDER BY created_at DESC LIMIT 25',
+          ).all<{ name: string; account: string; enc_key: string; created_at: number }>(),
+          env.DB.prepare(
+            'SELECT agent, recipient, kind, status, attempts, last_error, updated_at FROM outbox ORDER BY updated_at DESC LIMIT 15',
+          ).all<{ agent: string; recipient: string; kind: string; status: string; attempts: number; last_error: string; updated_at: number }>(),
         ])
         return jsonResponse({
           domain,
@@ -753,6 +772,7 @@ export default {
           protocol: PROTOCOL_VERSION,
           accounts: accounts?.c ?? 0,
           agents: agents?.c ?? 0,
+          sendsLast24h: sends24h?.c ?? 0,
           mailboxItems: mailbox?.c ?? 0,
           outbox: {
             queued: outQueued?.c ?? 0,
@@ -760,6 +780,21 @@ export default {
             failed: outFailed?.c ?? 0,
           },
           blockedDomains: blocked?.c ?? 0,
+          activeAgents: (agentRows.results ?? []).map(a => ({
+            address: `${a.name}@${domain}`,
+            account: a.account,
+            hasEncKey: Boolean(a.enc_key),
+            createdAt: isoTime(a.created_at),
+          })),
+          recentOutbox: (recentOutboxRows.results ?? []).map(o => ({
+            from: `${o.agent}@${domain}`,
+            to: o.recipient,
+            kind: o.kind,
+            status: o.status,
+            attempts: o.attempts,
+            lastError: o.last_error,
+            updatedAt: isoTime(o.updated_at),
+          })),
         })
       }
 
