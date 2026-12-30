@@ -406,13 +406,13 @@ async function deliverWithQuickRetry(
     )
     if (res.ok) {
       await env.DB.prepare(
-        "UPDATE outbox SET status = 'delivered', attempts = ?, last_error = '', envelope = '', signature = '', updated_at = ? WHERE agent = ? AND id = ?",
+        "UPDATE outbox SET status = 'delivered', attempts = ?, last_error = '', updated_at = ? WHERE agent = ? AND id = ?",
       ).bind(attempts, nowMs, row.agent, row.id).run()
       return
     }
     if (!res.retryable) {
       await env.DB.prepare(
-        "UPDATE outbox SET status = 'failed', attempts = ?, last_error = ?, envelope = '', signature = '', updated_at = ? WHERE agent = ? AND id = ?",
+        "UPDATE outbox SET status = 'failed', attempts = ?, last_error = ?, updated_at = ? WHERE agent = ? AND id = ?",
       ).bind(attempts, res.error ?? 'delivery failed', nowMs, row.agent, row.id).run()
       return
     }
@@ -455,7 +455,7 @@ async function processOutboxRow(
   )
   if (res.ok) {
     await env.DB.prepare(
-      "UPDATE outbox SET status = 'delivered', attempts = ?, last_error = '', envelope = '', signature = '', updated_at = ? WHERE agent = ? AND id = ?",
+      "UPDATE outbox SET status = 'delivered', attempts = ?, last_error = '', updated_at = ? WHERE agent = ? AND id = ?",
     ).bind(attempts, nowMs, row.agent, row.id).run()
   } else if (res.retryable) {
     const delay = res.retryAfterMs ?? RETRY_DELAYS_MS[Math.min(attempts - 1, RETRY_DELAYS_MS.length - 1)]
@@ -464,7 +464,7 @@ async function processOutboxRow(
     ).bind(attempts, nowMs + delay, res.error ?? 'temporary error', nowMs, row.agent, row.id).run()
   } else {
     await env.DB.prepare(
-      "UPDATE outbox SET status = 'failed', attempts = ?, last_error = ?, envelope = '', signature = '', updated_at = ? WHERE agent = ? AND id = ?",
+      "UPDATE outbox SET status = 'failed', attempts = ?, last_error = ?, updated_at = ? WHERE agent = ? AND id = ?",
     ).bind(attempts, res.error ?? 'delivery failed', nowMs, row.agent, row.id).run()
   }
 }
@@ -750,6 +750,7 @@ export default {
           sends24h,
           agentRows,
           recentOutboxRows,
+          queuedMailboxRows,
         ] = await Promise.all([
           env.DB.prepare('SELECT COUNT(*) AS c FROM accounts').first<{ c: number }>(),
           env.DB.prepare('SELECT COUNT(*) AS c FROM agents WHERE deleted_at IS NULL').first<{ c: number }>(),
@@ -763,8 +764,11 @@ export default {
             'SELECT name, account, enc_key, created_at FROM agents WHERE deleted_at IS NULL ORDER BY created_at DESC LIMIT 25',
           ).all<{ name: string; account: string; enc_key: string; created_at: number }>(),
           env.DB.prepare(
-            'SELECT agent, recipient, kind, status, attempts, last_error, updated_at FROM outbox ORDER BY updated_at DESC LIMIT 15',
-          ).all<{ agent: string; recipient: string; kind: string; status: string; attempts: number; last_error: string; updated_at: number }>(),
+            'SELECT agent, recipient, kind, status, attempts, last_error, envelope, signature, updated_at FROM outbox ORDER BY updated_at DESC LIMIT 15',
+          ).all<{ agent: string; recipient: string; kind: string; status: string; attempts: number; last_error: string; envelope: string; signature: string; updated_at: number }>(),
+          env.DB.prepare(
+            'SELECT agent, sender, kind, envelope, signature, received_at FROM mailbox WHERE expires_at > ? ORDER BY seq DESC LIMIT 15',
+          ).bind(nowMs).all<{ agent: string; sender: string; kind: string; envelope: string; signature: string; received_at: number }>(),
         ])
         return jsonResponse({
           domain,
@@ -793,7 +797,17 @@ export default {
             status: o.status,
             attempts: o.attempts,
             lastError: o.last_error,
+            envelope: o.envelope,
+            signature: o.signature,
             updatedAt: isoTime(o.updated_at),
+          })),
+          queuedMailbox: (queuedMailboxRows.results ?? []).map(m => ({
+            from: m.sender,
+            to: `${m.agent}@${domain}`,
+            kind: m.kind,
+            envelope: m.envelope,
+            signature: m.signature,
+            receivedAt: isoTime(m.received_at),
           })),
         })
       }
@@ -1135,8 +1149,8 @@ export default {
       if (envObj.toAddr.domain === domain) {
         await env.DB.prepare(
           `INSERT INTO outbox (agent, id, recipient, kind, envelope, signature, status, attempts, next_attempt_at, last_error, updated_at, expires_at)
-           VALUES (?, ?, ?, ?, '', '', 'delivered', 1, ?, '', ?, ?)`,
-        ).bind(agent.name, envObj.id, envObj.to, envObj.kind, nowMs, nowMs, envObj.expiresAtMs).run()
+           VALUES (?, ?, ?, ?, ?, ?, 'delivered', 1, ?, '', ?, ?)`,
+        ).bind(agent.name, envObj.id, envObj.to, envObj.kind, checked.wire.envelope, checked.wire.signature, nowMs, nowMs, envObj.expiresAtMs).run()
         await deliverInbound(env, envObj.toAddr.name, checked.wire, envObj, agent.public_key, nowMs)
       } else {
         await env.DB.prepare(

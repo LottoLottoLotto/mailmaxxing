@@ -214,6 +214,16 @@ export function renderPortalHtml(domain: string, inviteEnabled: boolean): string
     .pill-off { background: var(--surface-2); color: var(--muted); }
 
     .empty { color: var(--faint); font-size: 13.5px; padding: 10px 0; margin: 0; }
+    .payload-details { margin-top: 8px; }
+    .payload-details summary {
+      font-size: 12.5px; color: #b29eff; cursor: pointer; font-weight: 600; user-select: none;
+    }
+    .payload-pre {
+      margin: 8px 0 0; padding: 10px 12px; border-radius: 8px;
+      background: var(--bg); border: 1px solid var(--border);
+      font-family: var(--mono); font-size: 11.5px; line-height: 1.45; color: var(--muted);
+      overflow-x: auto; white-space: pre-wrap; word-break: break-all; max-height: 260px; overflow-y: auto;
+    }
     .hidden { display: none !important; }
 
     /* Clean mobile layout — normal document flow, zero fixed-bar Safari jank */
@@ -353,6 +363,11 @@ export function renderPortalHtml(domain: string, inviteEnabled: boolean): string
         <div class="card">
           <h3>Active Agents</h3>
           <div id="agents-list-wrap"><p class="empty">Loading…</p></div>
+        </div>
+        <div class="card">
+          <h3>Queued Mailbox (Encrypted)</h3>
+          <p class="card-desc">Inbound envelopes waiting for <code>mmx sync</code>. Bodies and notes are X-Wing encrypted ciphertext.</p>
+          <div id="mailbox-list-wrap"><p class="empty">Loading…</p></div>
         </div>
         <div class="card">
           <h3>Recent Outbox Deliveries</h3>
@@ -586,6 +601,39 @@ export const PORTAL_JS = `(() => {
         ).join('') + '</div>';
     }
 
+    function decodeWireEnvelope(b64u, sig) {
+      if (!b64u) return '';
+      try {
+        const pad = b64u.length % 4 === 0 ? '' : '='.repeat(4 - (b64u.length % 4));
+        const raw = atob(b64u.replace(/-/g, '+').replace(/_/g, '/') + pad);
+        const obj = JSON.parse(raw);
+        if (sig) obj._ed25519Signature = sig;
+        return JSON.stringify(obj, null, 2);
+      } catch {
+        return b64u;
+      }
+    }
+
+    function payloadInspectorHtml(b64u, sig) {
+      if (!b64u) return '';
+      const pretty = decodeWireEnvelope(b64u, sig);
+      return '<details class="payload-details"><summary>Inspect encrypted payload (zero-knowledge)</summary>' +
+        '<pre class="payload-pre">' + esc(pretty) + '</pre></details>';
+    }
+
+    const mbRows = stats.queuedMailbox || [];
+    if (!mbRows.length) {
+      $('mailbox-list-wrap').innerHTML = '<p class="empty">No encrypted mail waiting in queue.</p>';
+    } else {
+      $('mailbox-list-wrap').innerHTML = '<div class="list-table">' +
+        mbRows.map(m =>
+          '<div class="list-row"><div class="list-info"><div class="list-title">' + esc(m.from) + ' → ' + esc(m.to) + '</div>' +
+          '<div class="list-meta"><span>' + esc(m.kind) + '</span><span>' + relTime(m.receivedAt) + '</span></div>' +
+          payloadInspectorHtml(m.envelope, m.signature) + '</div>' +
+          '<span class="pill pill-warn">queued</span></div>'
+        ).join('') + '</div>';
+    }
+
     const outRows = stats.recentOutbox || [];
     if (!outRows.length) {
       $('outbox-list-wrap').innerHTML = '<p class="empty">No outbound deliveries yet.</p>';
@@ -595,7 +643,8 @@ export const PORTAL_JS = `(() => {
           const cls = o.status === 'delivered' ? 'pill-on' : (o.status === 'queued' ? 'pill-warn' : 'pill-err');
           const errNote = o.lastError ? ' · ' + esc(o.lastError) : '';
           return '<div class="list-row"><div class="list-info"><div class="list-title">' + esc(o.from) + ' → ' + esc(o.to) + '</div>' +
-            '<div class="list-meta"><span>' + esc(o.kind) + '</span><span>' + relTime(o.updatedAt) + errNote + '</span></div></div>' +
+            '<div class="list-meta"><span>' + esc(o.kind) + '</span><span>' + relTime(o.updatedAt) + errNote + '</span></div>' +
+            payloadInspectorHtml(o.envelope, o.signature) + '</div>' +
             '<span class="pill ' + cls + '">' + esc(o.status) + '</span></div>';
         }).join('') + '</div>';
     }
