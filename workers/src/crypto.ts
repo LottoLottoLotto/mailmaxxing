@@ -118,3 +118,122 @@ export async function signEd25519(privateKey: CryptoKey, message: Uint8Array | s
   const sig = new Uint8Array(await crypto.subtle.sign('Ed25519', privateKey, msgBytes))
   return toBase64Url(sig)
 }
+
+export async function constantTimeEqual(a: string, b: string): Promise<boolean> {
+  if (!a || !b) return false
+  const [ha, hb] = await Promise.all([sha256Hex(a), sha256Hex(b)])
+  let diff = 0
+  for (let i = 0; i < ha.length; i++) diff |= ha.charCodeAt(i) ^ hb.charCodeAt(i)
+  return diff === 0
+}
+
+async function importAdminHmacKey(secret: string): Promise<CryptoKey> {
+  const keyMat = await crypto.subtle.digest('SHA-256', enc.encode('mmx-admin-session:' + secret))
+  return crypto.subtle.importKey('raw', keyMat, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify'])
+}
+
+export async function signAdminSession(secret: string, expMs: number): Promise<string> {
+  const nonceBytes = new Uint8Array(12)
+  crypto.getRandomValues(nonceBytes)
+  const payload = `v1.${Math.floor(expMs)}.${toBase64Url(nonceBytes)}`
+  const key = await importAdminHmacKey(secret)
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, enc.encode(payload)))
+  return `${payload}.${toBase64Url(sig)}`
+}
+
+export async function verifyAdminSession(secret: string, token: string, nowMs: number): Promise<boolean> {
+  if (!secret || !token) return false
+  const parts = token.split('.')
+  if (parts.length !== 4 || parts[0] !== 'v1') return false
+  const expMs = Number(parts[1])
+  if (!Number.isFinite(expMs) || expMs <= nowMs) return false
+  const payload = `${parts[0]}.${parts[1]}.${parts[2]}`
+  const sigRaw = fromBase64Url(parts[3])
+  if (!sigRaw || sigRaw.length !== 32) return false
+  try {
+    const key = await importAdminHmacKey(secret)
+    return await crypto.subtle.verify('HMAC', key, sigRaw, enc.encode(payload))
+  } catch {
+    return false
+  }
+}
+
+interface AccessJwksCache {
+  teamDomain: string
+  fetchedAt: number
+  keys: Array<{ kid?: string; kty?: string; n?: string; e?: string; alg?: string }>
+}
+let accessJwksCache: AccessJwksCache | null = null
+
+async function fetchAccessJwks(teamDomain: string, nowMs: number): Promise<AccessJwksCache['keys']> {
+  const normalized = teamDomain.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '').toLowerCase()
+  if (accessJwksCache && accessJwksCache.teamDomain === normalized && nowMs - accessJwksCache.fetchedAt < 10 * 60_000) {
+    return accessJwksCache.keys
+  }
+  const res = await fetch(`https://${normalized}/cdn-cgi/access/certs`, {
+    headers: { Accept: 'application/json' },
+  })
+  if (!res.ok) return []
+  const body = await res.json().catch(() => null) as { keys?: AccessJwksCache['keys'] } | null
+  const keys = Array.isArray(body?.keys) ? body!.keys : []
+  accessJwksCache = { teamDomain: normalized, fetchedAt: nowMs, keys }
+  return keys
+}
+
+export async function verifyCloudflareAccessJwt(
+  jwt: string,
+  teamDomain: string,
+  expectedAud: string,
+  nowMs: number,
+): Promise<boolean> {
+  if (!jwt || !teamDomain || !expectedAud) return false
+  const parts = jwt.split('.')
+  if (parts.length !== 3) return false
+  const headerBytes = fromBase64Url(parts[0])
+  const payloadBytes = fromBase64Url(parts[1])
+  const sigBytes = fromBase64Url(parts[2])
+  if (!headerBytes || !payloadBytes || !sigBytes) return false
+
+  let header: { alg?: string; kid?: string }
+  let payload: { aud?: string | string[]; iss?: string; exp?: number; nbf?: number }
+  try {
+    header = JSON.parse(new TextDecoder().decode(headerBytes))
+    payload = JSON.parse(new TextDecoder().decode(payloadBytes))
+  } catch {
+    return false
+  }
+  if (header.alg !== 'RS256') return false
+
+  const nowSec = Math.floor(nowMs / 1000)
+  if (typeof payload.exp !== 'number' || payload.exp <= nowSec) return false
+  if (typeof payload.nbf === 'number' && payload.nbf > nowSec + 60) return false
+
+  const normalizedDomain = teamDomain.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '').toLowerCase()
+  const expectedIss = `https://${normalizedDomain}`
+  if ((payload.iss ?? '').replace(/\/+$/, '').toLowerCase() !== expectedIss) return false
+
+  const audList = Array.isArray(payload.aud) ? payload.aud : (typeof payload.aud === 'string' ? [payload.aud] : [])
+  if (!audList.includes(expectedAud.trim())) return false
+
+  const keys = await fetchAccessJwks(normalizedDomain, nowMs)
+  const candidates = header.kid ? keys.filter(k => k.kid === header.kid) : keys
+  const signingInput = enc.encode(`${parts[0]}.${parts[1]}`)
+
+  for (const jwk of candidates) {
+    if (jwk.kty !== 'RSA' || !jwk.n || !jwk.e) continue
+    try {
+      const cryptoKey = await crypto.subtle.importKey(
+        'jwk',
+        { kty: 'RSA', n: jwk.n, e: jwk.e, alg: 'RS256', ext: true },
+        { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+        false,
+        ['verify'],
+      )
+      const ok = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', cryptoKey, sigBytes, signingInput)
+      if (ok) return true
+    } catch {
+      continue
+    }
+  }
+  return false
+}

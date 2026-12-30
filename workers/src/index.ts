@@ -1,11 +1,15 @@
 // mailmaxxing/0.2 reference server for Cloudflare Workers Free + D1 (SQLite).
 import {
+  constantTimeEqual,
   generateEd25519Seed,
   importEd25519Seed,
   isValidEd25519PublicKey,
   isValidXWingPublicKey,
   randomToken,
   sha256Hex,
+  signAdminSession,
+  verifyAdminSession,
+  verifyCloudflareAccessJwt,
   type ServerSigningKey,
 } from './crypto'
 import {
@@ -46,6 +50,11 @@ export interface Env {
   MMX_ADMIN_TOKEN?: string
   // MMX_INVITE_CODE: Optional invite code enabling self-service account claiming via POST /v0/invite/claim.
   MMX_INVITE_CODE?: string
+  // Optional Cloudflare Access (Zero Trust) JWT validation for the admin portal & /v0/admin/*:
+  // MMX_ACCESS_TEAM_DOMAIN: e.g. "yourteam.cloudflareaccess.com"
+  // MMX_ACCESS_AUD: Application Audience (AUD) Tag from Cloudflare Zero Trust Access
+  MMX_ACCESS_TEAM_DOMAIN?: string
+  MMX_ACCESS_AUD?: string
 }
 
 const RESERVED_NAMES = new Set([
@@ -79,7 +88,96 @@ const INIT_SQL: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS send_log (account TEXT NOT NULL, sent_at INTEGER NOT NULL)`,
   `CREATE INDEX IF NOT EXISTS send_log_account ON send_log(account, sent_at)`,
   `CREATE TABLE IF NOT EXISTS blocked_domains (domain TEXT PRIMARY KEY, reason TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS auth_failures (ip TEXT NOT NULL, failed_at INTEGER NOT NULL)`,
+  `CREATE INDEX IF NOT EXISTS auth_failures_ip ON auth_failures(ip, failed_at)`,
 ]
+
+const ADMIN_SESSION_COOKIE = 'mmx_admin_session'
+const ADMIN_SESSION_TTL_SEC = 12 * 60 * 60 // 12 hours
+const AUTH_RATE_WINDOW_MS = 15 * 60 * 1000 // 15 minutes
+const AUTH_RATE_MAX_FAILS = 10
+
+function parseCookie(request: Request, name: string): string {
+  const header = request.headers.get('Cookie') ?? ''
+  for (const part of header.split(';')) {
+    const eq = part.indexOf('=')
+    if (eq < 0) continue
+    if (part.slice(0, eq).trim() === name) {
+      return part.slice(eq + 1).trim()
+    }
+  }
+  return ''
+}
+
+function clientIp(request: Request): string {
+  return (
+    request.headers.get('CF-Connecting-IP')?.trim() ||
+    request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() ||
+    'unknown'
+  )
+}
+
+async function isAuthRateLimited(env: Env, ip: string, nowMs: number): Promise<boolean> {
+  const cutoff = nowMs - AUTH_RATE_WINDOW_MS
+  const row = await env.DB.prepare(
+    'SELECT COUNT(*) AS c FROM auth_failures WHERE ip = ? AND failed_at > ?',
+  ).bind(ip, cutoff).first<{ c: number }>()
+  return (row?.c ?? 0) >= AUTH_RATE_MAX_FAILS
+}
+
+async function recordAuthFailure(env: Env, ip: string, nowMs: number): Promise<void> {
+  await env.DB.prepare('INSERT INTO auth_failures (ip, failed_at) VALUES (?, ?)').bind(ip, nowMs).run()
+}
+
+function sessionCookieHeader(value: string, maxAgeSec: number, isHttps: boolean): string {
+  const attrs = [
+    `${ADMIN_SESSION_COOKIE}=${value}`,
+    'HttpOnly',
+    'SameSite=Strict',
+    'Path=/',
+    `Max-Age=${maxAgeSec}`,
+  ]
+  if (isHttps) attrs.push('Secure')
+  return attrs.join('; ')
+}
+
+async function authenticateAdmin(
+  request: Request,
+  env: Env,
+  nowMs: number,
+): Promise<{ enabled: boolean; ok: boolean; via?: 'bearer' | 'cookie' | 'access' }> {
+  const adminSecret = env.MMX_ADMIN_TOKEN?.trim() ?? ''
+  const accessTeam = env.MMX_ACCESS_TEAM_DOMAIN?.trim() ?? ''
+  const accessAud = env.MMX_ACCESS_AUD?.trim() ?? ''
+  const hasAccess = Boolean(accessTeam && accessAud)
+  const enabled = Boolean(adminSecret || hasAccess)
+  if (!enabled) return { enabled: false, ok: false }
+
+  if (hasAccess) {
+    const cfJwt =
+      request.headers.get('Cf-Access-Jwt-Assertion')?.trim() ||
+      parseCookie(request, 'CF_Authorization')
+    if (cfJwt && await verifyCloudflareAccessJwt(cfJwt, accessTeam, accessAud, nowMs)) {
+      return { enabled: true, ok: true, via: 'access' }
+    }
+  }
+
+  if (adminSecret) {
+    const auth = request.headers.get('Authorization') ?? ''
+    if (auth.startsWith('Bearer ')) {
+      const token = auth.slice(7).trim()
+      if (await constantTimeEqual(token, adminSecret)) {
+        return { enabled: true, ok: true, via: 'bearer' }
+      }
+    }
+    const cookie = parseCookie(request, ADMIN_SESSION_COOKIE)
+    if (cookie && await verifyAdminSession(adminSecret, cookie, nowMs)) {
+      return { enabled: true, ok: true, via: 'cookie' }
+    }
+  }
+
+  return { enabled: true, ok: false }
+}
 
 let schemaReady = false
 async function ensureSchema(db: D1Database): Promise<void> {
@@ -352,6 +450,7 @@ async function runRetryAndHousekeeping(env: Env, domain: string): Promise<void> 
     env.DB.prepare('DELETE FROM seen_ids WHERE expires_at <= ?').bind(nowMs),
     env.DB.prepare('DELETE FROM received_knocks WHERE received_at <= ?').bind(monthAgo),
     env.DB.prepare('DELETE FROM outbox WHERE expires_at <= ?').bind(weekAgo),
+    env.DB.prepare('DELETE FROM auth_failures WHERE failed_at <= ?').bind(nowMs - AUTH_RATE_WINDOW_MS),
   ])
 }
 
@@ -398,6 +497,10 @@ export default {
       if (!expectedCode) {
         return errorResponse(404, 'not_found', 'Invite signups are not enabled on this server')
       }
+      const ip = clientIp(request)
+      if (await isAuthRateLimited(env, ip, nowMs)) {
+        return errorResponse(429, 'rate_limited', 'Too many failed attempts; try again later', { 'Retry-After': '900' })
+      }
       const parsedBody = await readJsonBody(request, 8_192)
       if (!parsedBody.data || typeof parsedBody.data !== 'object') {
         return errorResponse(parsedBody.status ?? 400, 'invalid_request', parsedBody.error ?? 'Invalid JSON')
@@ -408,11 +511,8 @@ export default {
       if (!inviteCode) {
         return errorResponse(400, 'invalid_request', 'Invite code is required')
       }
-      // Constant-time comparison via SHA-256 digest
-      const [gotHash, wantHash] = await Promise.all([sha256Hex(inviteCode), sha256Hex(expectedCode)])
-      let diff = 0
-      for (let i = 0; i < gotHash.length; i++) diff |= gotHash.charCodeAt(i) ^ wantHash.charCodeAt(i)
-      if (diff !== 0) {
+      if (!(await constantTimeEqual(inviteCode, expectedCode))) {
+        await recordAuthFailure(env, ip, nowMs)
         return errorResponse(401, 'invalid_invite', 'Invalid invite code')
       }
       if (!name || !/^[a-z0-9._-]{1,64}$/.test(name)) {
@@ -460,14 +560,65 @@ export default {
       return jsonResponse(body)
     }
 
-    // ── Admin API (optional, gated by MMX_ADMIN_TOKEN secret) ─────────────────
+    // ── Admin Session Cookie Endpoints (HttpOnly; Secure; SameSite=Strict) ───
+    if (path === '/v0/admin/session') {
+      const isHttps = url.protocol === 'https:'
+      if (method === 'DELETE') {
+        return jsonResponse({ ok: true }, 200, {
+          'Set-Cookie': sessionCookieHeader('', 0, isHttps),
+          'Cache-Control': 'no-store',
+        })
+      }
+      if (method === 'GET') {
+        const check = await authenticateAdmin(request, env, nowMs)
+        if (!check.enabled) return errorResponse(404, 'not_found', 'Admin API not enabled')
+        if (!check.ok) return errorResponse(401, 'unauthorized', 'Not signed in')
+        return jsonResponse({ authenticated: true, via: check.via }, 200, { 'Cache-Control': 'no-store' })
+      }
+      if (method === 'POST') {
+        const adminSecret = env.MMX_ADMIN_TOKEN?.trim() ?? ''
+        if (!adminSecret) return errorResponse(404, 'not_found', 'Admin token sign-in is not enabled')
+        const ip = clientIp(request)
+        if (await isAuthRateLimited(env, ip, nowMs)) {
+          return errorResponse(429, 'rate_limited', 'Too many failed login attempts; try again in 15 minutes', {
+            'Retry-After': '900',
+          })
+        }
+        const parsedBody = await readJsonBody(request, 8_192)
+        if (!parsedBody.data || typeof parsedBody.data !== 'object') {
+          return errorResponse(parsedBody.status ?? 400, 'invalid_request', parsedBody.error ?? 'Invalid JSON')
+        }
+        const token = typeof (parsedBody.data as Record<string, unknown>).token === 'string'
+          ? ((parsedBody.data as Record<string, unknown>).token as string).trim()
+          : ''
+        if (!(await constantTimeEqual(token, adminSecret))) {
+          await recordAuthFailure(env, ip, nowMs)
+          return errorResponse(401, 'unauthorized', 'Invalid admin token')
+        }
+        const signed = await signAdminSession(adminSecret, nowMs + ADMIN_SESSION_TTL_SEC * 1000)
+        return jsonResponse({ ok: true, expiresInSeconds: ADMIN_SESSION_TTL_SEC }, 200, {
+          'Set-Cookie': sessionCookieHeader(signed, ADMIN_SESSION_TTL_SEC, isHttps),
+          'Cache-Control': 'no-store',
+        })
+      }
+      return errorResponse(405, 'method_not_allowed', 'Method not allowed')
+    }
+
+    // ── Admin API (Bearer token, HttpOnly session cookie, or Cloudflare Access)
     if (path.startsWith('/v0/admin/')) {
-      if (!env.MMX_ADMIN_TOKEN) {
+      const check = await authenticateAdmin(request, env, nowMs)
+      if (!check.enabled) {
         return errorResponse(404, 'not_found', 'Admin API not enabled')
       }
-      const auth = request.headers.get('Authorization') ?? ''
-      if (auth !== `Bearer ${env.MMX_ADMIN_TOKEN}`) {
-        return errorResponse(401, 'unauthorized', 'Invalid admin token')
+      if (!check.ok) {
+        const ip = clientIp(request)
+        if (await isAuthRateLimited(env, ip, nowMs)) {
+          return errorResponse(429, 'rate_limited', 'Too many failed attempts; try again later', { 'Retry-After': '900' })
+        }
+        if (request.headers.has('Authorization')) {
+          await recordAuthFailure(env, ip, nowMs)
+        }
+        return errorResponse(401, 'unauthorized', 'Invalid admin credentials')
       }
 
       // GET /v0/admin/stats

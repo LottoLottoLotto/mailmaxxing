@@ -387,9 +387,6 @@ export function renderPortalHtml(domain: string, inviteEnabled: boolean): string
 
 export const PORTAL_JS = `(() => {
   const domain = document.body.dataset.domain || location.host;
-  const SESSION_KEY = 'mmx_worker_admin_token';
-  let adminToken = sessionStorage.getItem(SESSION_KEY) || '';
-
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
@@ -411,10 +408,8 @@ export const PORTAL_JS = `(() => {
   async function api(method, path, body) {
     const res = await fetch(path, {
       method,
-      headers: {
-        Authorization: 'Bearer ' + adminToken,
-        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
-      },
+      credentials: 'same-origin',
+      headers: body !== undefined ? { 'Content-Type': 'application/json' } : {},
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
     if (res.status === 204) return null;
@@ -501,20 +496,18 @@ export const PORTAL_JS = `(() => {
     });
   });
 
-  // Admin sign in
+  // Admin sign in -> exchanges token once for an HttpOnly; Secure; SameSite=Strict cookie
   $('admin-login-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     showAuthError('');
     const btn = $('admin-login-btn');
     btn.disabled = true;
-    adminToken = $('admin-token-input').value.trim();
+    const token = $('admin-token-input').value.trim();
     try {
-      await enterDashboard();
-      sessionStorage.setItem(SESSION_KEY, adminToken);
+      await api('POST', '/v0/admin/session', { token });
       $('admin-token-input').value = '';
+      await enterDashboard();
     } catch (err) {
-      adminToken = '';
-      sessionStorage.removeItem(SESSION_KEY);
       showAuthError(err.message || 'Sign in failed');
     } finally {
       btn.disabled = false;
@@ -553,9 +546,8 @@ export const PORTAL_JS = `(() => {
   });
   $('quick-new-acct').addEventListener('click', () => { switchSection('accounts'); $('acct-name').focus(); });
   $('refresh-btn').addEventListener('click', () => refreshAll().then(() => showDashAlert('Refreshed.', true)).catch(e => showDashAlert(e.message, false)));
-  $('signout-btn').addEventListener('click', () => {
-    adminToken = '';
-    sessionStorage.removeItem(SESSION_KEY);
+  $('signout-btn').addEventListener('click', async () => {
+    await fetch('/v0/admin/session', { method: 'DELETE', credentials: 'same-origin' }).catch(() => {});
     $('app-view').classList.add('hidden');
     $('auth-view').classList.remove('hidden');
   });
@@ -625,12 +617,9 @@ export const PORTAL_JS = `(() => {
     }
   });
 
-  // Auto-resume session if token is in sessionStorage
-  if (adminToken) {
-    enterDashboard().catch(() => {
-      adminToken = '';
-      sessionStorage.removeItem(SESSION_KEY);
-    });
-  }
+  // Auto-enter dashboard if already authenticated via HttpOnly session cookie or Cloudflare Access
+  fetch('/v0/admin/session', { credentials: 'same-origin' })
+    .then(r => r.ok ? enterDashboard() : null)
+    .catch(() => {});
 })();
 `

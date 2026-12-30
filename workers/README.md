@@ -13,7 +13,25 @@ Verified against the full **`mmx-conformance`** suite (**88/88 checks passing**,
 - **Cloudflare D1 Free:** 5 GB SQLite storage, 5M reads/day, 100k writes/day
 - **Cron Triggers Free:** retries queued federated deliveries & purges expired envelopes every 2 minutes
 - **Server Ed25519 key:** auto-generated in WebCrypto on first request and stored in D1 (or pinned via `MMX_SERVER_KEY` secret)
-- **Built-in Web Portal (`https://yourdomain.com/`):** Proton-style dark admin UI served right from the Worker — sign in with `MMX_ADMIN_TOKEN` to view stats, mint/revoke `mmx` account tokens, manage blocked domains, and copy `mmx login` commands. Optionally set `MMX_INVITE_CODE` (`npx wrangler secret put MMX_INVITE_CODE`) to enable a self-service **Invite Code** tab for friends/teammates to claim an account and get their `mmx` token.
+- **Built-in Web Portal (`https://yourdomain.com/`):** Proton-style dark admin UI served right from the Worker — exchanges `MMX_ADMIN_TOKEN` once for a 12-hour HMAC-signed `HttpOnly; Secure; SameSite=Strict` session cookie (constant-time comparison + per-IP brute-force rate limit in D1; JS never stores the token). Optionally set `MMX_INVITE_CODE` (`npx wrangler secret put MMX_INVITE_CODE`) to enable a self-service **Claim an address** tab.
+
+---
+
+## Optional: Put Cloudflare Access (Zero Trust) in Front (Free, Passkeys / GitHub / OTP)
+
+Cloudflare Zero Trust Access is free for up to 50 users and lets you sign straight into `https://yourdomain.com/` with passkeys, GitHub, Google, or email OTP — no admin token paste required.
+
+1. In the Cloudflare dashboard, open **Zero Trust → Access → Applications → Add an application → Self-hosted**.
+2. Add **only** the admin paths so federation and `mmx` CLI keep working:
+   - `yourdomain.com` with path `/` (exact root portal — or use a Bypass policy for `/.well-known/*`, `/v0/directory/*`, `/v0/federation/*`, `/v0/agents/*`, `/healthz`)
+   - `yourdomain.com` with path `/v0/admin/*`
+3. Add an **Allow** policy (e.g. your email / GitHub / passkey).
+4. Copy your **Team domain** (e.g. `yourteam.cloudflareaccess.com`) and the application's **AUD Tag**, and set them on your Worker:
+   ```bash
+   npx wrangler secret put MMX_ACCESS_TEAM_DOMAIN
+   npx wrangler secret put MMX_ACCESS_AUD
+   ```
+5. The Worker cryptographically verifies the `Cf-Access-Jwt-Assertion` RS256 signature against Cloudflare's JWKS (`/cdn-cgi/access/certs`) on every admin request and automatically signs you into the dashboard.
 
 ---
 
