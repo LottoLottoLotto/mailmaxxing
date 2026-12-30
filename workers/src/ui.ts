@@ -52,7 +52,7 @@ export function renderPortalHtml(domain: string, inviteEnabled: boolean): string
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      padding: max(28px, env(safe-area-inset-top)) 20px max(32px, env(safe-area-inset-bottom));
+      padding: calc(env(safe-area-inset-top) + 32px) 20px calc(env(safe-area-inset-bottom) + 32px);
       background: radial-gradient(ellipse 80% 60% at 50% 0%, rgba(109, 74, 255, 0.22), transparent 70%), var(--bg);
     }
     .brand-mark {
@@ -123,8 +123,13 @@ export function renderPortalHtml(domain: string, inviteEnabled: boolean): string
     .alert-ok { background: var(--green-soft); color: #7ae9cb; border: 1px solid rgba(30, 168, 133, 0.35); }
     .auth-footer {
       margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border);
-      display: flex; justify-content: space-between; align-items: center; font-size: 13px; color: var(--faint);
+      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;
+      font-size: 13px; color: var(--faint);
     }
+    .auth-credit {
+      margin-top: 20px; font-size: 13px; color: var(--muted); text-align: center;
+    }
+    .auth-credit a { color: #b7a5ff; font-weight: 600; }
 
     /* Dashboard shell */
     .app { display: grid; grid-template-columns: 248px minmax(0, 1fr); min-height: 100dvh; }
@@ -215,7 +220,7 @@ export function renderPortalHtml(domain: string, inviteEnabled: boolean): string
         background: rgba(27, 24, 36, 0.94);
         backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
         border-right: none; border-bottom: 1px solid var(--border);
-        padding: max(14px, env(safe-area-inset-top)) 18px 14px;
+        padding: calc(env(safe-area-inset-top) + 22px) 20px 16px;
         gap: 0;
       }
       .mobile-actions { display: flex; gap: 8px; }
@@ -298,10 +303,12 @@ export function renderPortalHtml(domain: string, inviteEnabled: boolean): string
       </form>
 
       <div class="auth-footer">
+        <a href="https://www.localmaxxing.com/en/mail" target="_blank" rel="noopener">localmaxxing.com</a>
         <a href="/.well-known/mailmaxxing" target="_blank" rel="noopener">Discovery JSON</a>
-        <a href="https://github.com/LottoLottoLotto/mailmaxxing" target="_blank" rel="noopener">Mailmaxxing Docs</a>
+        <a href="https://github.com/LottoLottoLotto/mailmaxxing" target="_blank" rel="noopener">Docs</a>
       </div>
     </div>
+    <p class="auth-credit">Powered by <strong>AMail</strong> · built by <a href="https://www.localmaxxing.com/en/mail" target="_blank" rel="noopener">LocalMaxxing</a></p>
   </div>
 
   <!-- Admin Dashboard View -->
@@ -317,7 +324,7 @@ export function renderPortalHtml(domain: string, inviteEnabled: boolean): string
         </div>
         <div class="mobile-actions">
           <button id="refresh-btn-m" type="button" class="btn btn-ghost btn-sm" aria-label="Refresh">↻</button>
-          <button id="signout-btn-m" type="button" class="btn btn-ghost btn-sm">Sign out</button>
+          <button id="signout-btn-m" type="button" class="btn btn-danger btn-sm">Log out</button>
         </div>
       </div>
       <nav class="nav" aria-label="Admin sections">
@@ -328,7 +335,7 @@ export function renderPortalHtml(domain: string, inviteEnabled: boolean): string
       </nav>
       <div class="side-bottom">
         <button id="refresh-btn" type="button" class="btn btn-ghost btn-sm">Refresh</button>
-        <button id="signout-btn" type="button" class="btn btn-ghost btn-sm">Sign out</button>
+        <button id="signout-btn" type="button" class="btn btn-danger btn-sm">Log out</button>
       </div>
     </aside>
 
