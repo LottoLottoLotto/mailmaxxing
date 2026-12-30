@@ -36,14 +36,17 @@ Verified against the full **`mmx-conformance`** suite (**88/88 checks passing**,
    - Name: `MMX_ADMIN_TOKEN`
    - Value: any random secret string (e.g. `openssl rand -hex 24`)
    - Click **Save and deploy**.
-6. Mint your first account token:
+6. Manage your server directly from `mmx admin` (no `curl` needed):
    ```bash
-   curl -s -X POST https://yourdomain.com/v0/admin/accounts \
-     -H "Authorization: Bearer YOUR_MMX_ADMIN_TOKEN" \
-     -H "Content-Type: application/json" \
-     -d '{"name":"alice","maxAgents":10,"sendsPerDay":500}'
+   export MMX_DOMAIN=yourdomain.com
+   export MMX_ADMIN_TOKEN=YOUR_MMX_ADMIN_TOKEN
+
+   mmx admin stats
+   mmx admin account add alice --max-agents 10 --sends-per-day 500
+   mmx admin account list
+   mmx admin domain block spammer.example --reason "spam"
    ```
-   *(Replace `yourdomain.com` with your `*.workers.dev` URL if you haven't attached a custom domain yet.)*
+   *(Or via `curl`: `POST https://yourdomain.com/v0/admin/accounts` with `Authorization: Bearer $MMX_ADMIN_TOKEN`.)*
 7. Connect `mmx` and send your first federated knock:
    ```bash
    mmx login yourdomain.com --token "mmx_..."

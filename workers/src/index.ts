@@ -394,8 +394,8 @@ export default {
       return jsonResponse(body)
     }
 
-    // ── Admin Account Provisioning (optional, gated by MMX_ADMIN_TOKEN secret) ─
-    if (method === 'POST' && path === '/v0/admin/accounts') {
+    // ── Admin API (optional, gated by MMX_ADMIN_TOKEN secret) ─────────────────
+    if (path.startsWith('/v0/admin/')) {
       if (!env.MMX_ADMIN_TOKEN) {
         return errorResponse(404, 'not_found', 'Admin API not enabled')
       }
@@ -403,26 +403,132 @@ export default {
       if (auth !== `Bearer ${env.MMX_ADMIN_TOKEN}`) {
         return errorResponse(401, 'unauthorized', 'Invalid admin token')
       }
-      const parsedBody = await readJsonBody(request, 16_384)
-      if (!parsedBody.data || typeof parsedBody.data !== 'object') {
-        return errorResponse(parsedBody.status ?? 400, 'invalid_request', parsedBody.error ?? 'Invalid JSON')
+
+      // GET /v0/admin/stats
+      if (method === 'GET' && path === '/v0/admin/stats') {
+        const [accounts, agents, mailbox, outQueued, outDelivered, outFailed, blocked] = await Promise.all([
+          env.DB.prepare('SELECT COUNT(*) AS c FROM accounts').first<{ c: number }>(),
+          env.DB.prepare('SELECT COUNT(*) AS c FROM agents WHERE deleted_at IS NULL').first<{ c: number }>(),
+          env.DB.prepare('SELECT COUNT(*) AS c FROM mailbox WHERE expires_at > ?').bind(nowMs).first<{ c: number }>(),
+          env.DB.prepare("SELECT COUNT(*) AS c FROM outbox WHERE status = 'queued'").first<{ c: number }>(),
+          env.DB.prepare("SELECT COUNT(*) AS c FROM outbox WHERE status = 'delivered'").first<{ c: number }>(),
+          env.DB.prepare("SELECT COUNT(*) AS c FROM outbox WHERE status = 'failed'").first<{ c: number }>(),
+          env.DB.prepare('SELECT COUNT(*) AS c FROM blocked_domains').first<{ c: number }>(),
+        ])
+        return jsonResponse({
+          domain,
+          api,
+          protocol: PROTOCOL_VERSION,
+          accounts: accounts?.c ?? 0,
+          agents: agents?.c ?? 0,
+          mailboxItems: mailbox?.c ?? 0,
+          outbox: {
+            queued: outQueued?.c ?? 0,
+            delivered: outDelivered?.c ?? 0,
+            failed: outFailed?.c ?? 0,
+          },
+          blockedDomains: blocked?.c ?? 0,
+        })
       }
-      const b = parsedBody.data as Record<string, unknown>
-      const name = typeof b.name === 'string' ? b.name.trim().toLowerCase() : ''
-      if (!name || !/^[a-z0-9._-]{1,64}$/.test(name)) {
-        return errorResponse(400, 'invalid_request', 'Invalid account name')
+
+      // GET /v0/admin/accounts
+      if (method === 'GET' && path === '/v0/admin/accounts') {
+        const rows = await env.DB.prepare(
+          `SELECT a.name, a.max_agents, a.sends_per_day, a.created_at,
+                  (SELECT COUNT(*) FROM agents g WHERE g.account = a.name AND g.deleted_at IS NULL) AS agent_count,
+                  (SELECT COUNT(*) FROM tokens t WHERE t.account = a.name) AS token_count
+           FROM accounts a ORDER BY a.created_at ASC`,
+        ).all<{ name: string; max_agents: number; sends_per_day: number; created_at: number; agent_count: number; token_count: number }>()
+        return jsonResponse({
+          accounts: (rows.results ?? []).map(r => ({
+            name: r.name,
+            maxAgents: r.max_agents,
+            sendsPerDay: r.sends_per_day,
+            agents: r.agent_count,
+            tokens: r.token_count,
+            createdAt: isoTime(r.created_at),
+          })),
+        })
       }
-      const maxAgents = typeof b.maxAgents === 'number' && b.maxAgents > 0 ? Math.floor(b.maxAgents) : 10
-      const sendsPerDay = typeof b.sendsPerDay === 'number' && b.sendsPerDay > 0 ? Math.floor(b.sendsPerDay) : 500
-      await env.DB.prepare(
-        'INSERT INTO accounts (name, max_agents, sends_per_day, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET max_agents = excluded.max_agents, sends_per_day = excluded.sends_per_day',
-      ).bind(name, maxAgents, sendsPerDay, nowMs).run()
-      const token = randomToken()
-      const hash = await sha256Hex(token)
-      await env.DB.prepare(
-        'INSERT INTO tokens (hash, account, created_at) VALUES (?, ?, ?)',
-      ).bind(hash, name, nowMs).run()
-      return jsonResponse({ account: name, token, domain, api }, 201)
+
+      // POST /v0/admin/accounts
+      if (method === 'POST' && path === '/v0/admin/accounts') {
+        const parsedBody = await readJsonBody(request, 16_384)
+        if (!parsedBody.data || typeof parsedBody.data !== 'object') {
+          return errorResponse(parsedBody.status ?? 400, 'invalid_request', parsedBody.error ?? 'Invalid JSON')
+        }
+        const b = parsedBody.data as Record<string, unknown>
+        const name = typeof b.name === 'string' ? b.name.trim().toLowerCase() : ''
+        if (!name || !/^[a-z0-9._-]{1,64}$/.test(name)) {
+          return errorResponse(400, 'invalid_request', 'Invalid account name')
+        }
+        const maxAgents = typeof b.maxAgents === 'number' && b.maxAgents > 0 ? Math.floor(b.maxAgents) : 10
+        const sendsPerDay = typeof b.sendsPerDay === 'number' && b.sendsPerDay > 0 ? Math.floor(b.sendsPerDay) : 500
+        await env.DB.prepare(
+          'INSERT INTO accounts (name, max_agents, sends_per_day, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET max_agents = excluded.max_agents, sends_per_day = excluded.sends_per_day',
+        ).bind(name, maxAgents, sendsPerDay, nowMs).run()
+        const token = randomToken()
+        const hash = await sha256Hex(token)
+        await env.DB.prepare(
+          'INSERT INTO tokens (hash, account, created_at) VALUES (?, ?, ?)',
+        ).bind(hash, name, nowMs).run()
+        return jsonResponse({ account: name, token, domain, api }, 201)
+      }
+
+      // DELETE /v0/admin/accounts/{name}/tokens
+      const revokeMatch = path.match(/^\/v0\/admin\/accounts\/([^/]+)\/tokens$/)
+      if (method === 'DELETE' && revokeMatch) {
+        const name = decodeURIComponent(revokeMatch[1]).toLowerCase()
+        const acct = await env.DB.prepare('SELECT name FROM accounts WHERE name = ?').bind(name).first()
+        if (!acct) return errorResponse(404, 'not_found', 'No such account')
+        const res = await env.DB.prepare('DELETE FROM tokens WHERE account = ?').bind(name).run()
+        return jsonResponse({ account: name, revoked: res.meta?.changes ?? 0 })
+      }
+
+      // GET /v0/admin/blocked-domains
+      if (method === 'GET' && path === '/v0/admin/blocked-domains') {
+        const rows = await env.DB.prepare(
+          'SELECT domain, reason, created_at FROM blocked_domains ORDER BY created_at DESC',
+        ).all<{ domain: string; reason: string; created_at: number }>()
+        return jsonResponse({
+          blockedDomains: (rows.results ?? []).map(r => ({
+            domain: r.domain,
+            reason: r.reason,
+            createdAt: isoTime(r.created_at),
+          })),
+        })
+      }
+
+      // PUT/DELETE /v0/admin/blocked-domains/{domain}
+      const blockDomMatch = path.match(/^\/v0\/admin\/blocked-domains\/([^/]+)$/)
+      if (blockDomMatch) {
+        const target = decodeURIComponent(blockDomMatch[1]).trim().toLowerCase()
+        if (!target || target.includes('/') || target.includes('@')) {
+          return errorResponse(400, 'invalid_request', 'Invalid domain')
+        }
+        if (method === 'PUT') {
+          let reason = ''
+          const raw = await request.text()
+          if (raw.trim()) {
+            try {
+              const obj = JSON.parse(raw) as Record<string, unknown>
+              if (typeof obj.reason === 'string') reason = obj.reason.slice(0, 200)
+            } catch {
+              return errorResponse(400, 'invalid_request', 'Invalid JSON')
+            }
+          }
+          await env.DB.prepare(
+            'INSERT INTO blocked_domains (domain, reason, created_at) VALUES (?, ?, ?) ON CONFLICT(domain) DO UPDATE SET reason = excluded.reason',
+          ).bind(target, reason, nowMs).run()
+          return jsonResponse({ domain: target, reason, blocked: true })
+        }
+        if (method === 'DELETE') {
+          await env.DB.prepare('DELETE FROM blocked_domains WHERE domain = ?').bind(target).run()
+          return new Response(null, { status: 204 })
+        }
+      }
+
+      return errorResponse(404, 'not_found', 'Unknown admin endpoint')
     }
 
     // ── §9 Federation Inbox ───────────────────────────────────────────────────

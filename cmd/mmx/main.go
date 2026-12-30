@@ -50,6 +50,7 @@ var commands = map[string]command{
 	"reject":      {"reject <id>", "drop an escalated message", (*cli).reject},
 	"version":     {"version", "print the mmx version and protocol version", (*cli).versionCmd},
 	"update":      {"update [--dry-run] [--version TAG]", "download and install the latest mmx release (SHA-256 verified)", (*cli).updateCmd},
+	"admin":       {"admin <stats|account|domain> [--domain D] [--admin-token T]", "manage a remote mailmaxxing server (e.g. Cloudflare Workers)", (*cli).adminCmd},
 }
 
 func main() {
