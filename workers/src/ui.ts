@@ -8,7 +8,10 @@ export function renderPortalHtml(domain: string, inviteEnabled: boolean): string
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#16141c" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>AMail · ${d}</title>
   <style>
     :root {
@@ -31,29 +34,33 @@ export function renderPortalHtml(domain: string, inviteEnabled: boolean): string
       --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
     }
-    * { box-sizing: border-box; }
-    html, body { margin: 0; padding: 0; min-height: 100%; background: var(--bg); color: var(--text); font-family: var(--sans); -webkit-font-smoothing: antialiased; }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0; padding: 0; min-height: 100%; overflow-x: hidden;
+      background: var(--bg); color: var(--text); font-family: var(--sans);
+      -webkit-font-smoothing: antialiased; text-size-adjust: 100%;
+    }
     a { color: #a792ff; text-decoration: none; }
     a:hover { text-decoration: underline; }
     code, pre { font-family: var(--mono); }
-    button, input { font-family: inherit; }
+    button, input { font-family: inherit; touch-action: manipulation; }
 
     /* Auth / Login view */
     .auth-wrap {
-      min-height: 100vh;
+      min-height: 100dvh;
       display: flex;
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      padding: 24px 16px;
+      padding: max(20px, env(safe-area-inset-top)) 16px max(24px, env(safe-area-inset-bottom));
       background: radial-gradient(ellipse 80% 60% at 50% 0%, rgba(109, 74, 255, 0.22), transparent 70%), var(--bg);
     }
     .brand-mark {
       display: inline-flex; align-items: center; gap: 10px;
-      margin-bottom: 24px; font-weight: 700; font-size: 20px; letter-spacing: -0.02em;
+      margin-bottom: 20px; font-weight: 700; font-size: 20px; letter-spacing: -0.02em;
     }
     .brand-icon {
-      width: 36px; height: 36px; border-radius: 10px;
+      width: 36px; height: 36px; border-radius: 10px; flex-shrink: 0;
       background: linear-gradient(135deg, #6d4aff 0%, #9b7dff 100%);
       display: flex; align-items: center; justify-content: center;
       box-shadow: 0 8px 24px rgba(109, 74, 255, 0.35);
@@ -64,16 +71,17 @@ export function renderPortalHtml(domain: string, inviteEnabled: boolean): string
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 16px;
-      padding: 28px;
+      padding: 24px;
       box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
     }
     .domain-pill {
-      display: inline-flex; align-items: center; gap: 7px;
+      display: inline-flex; align-items: center; gap: 7px; max-width: 100%;
       padding: 4px 10px; border-radius: 999px;
       background: var(--green-soft); color: #5ce0bc;
       font-size: 12px; font-weight: 600; margin-bottom: 14px;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     }
-    .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); flex-shrink: 0; }
     .auth-card h1 { margin: 0 0 6px; font-size: 22px; font-weight: 700; letter-spacing: -0.02em; }
     .auth-sub { margin: 0 0 20px; font-size: 13.5px; color: var(--muted); line-height: 1.5; }
     .tabs {
@@ -81,22 +89,23 @@ export function renderPortalHtml(domain: string, inviteEnabled: boolean): string
       background: var(--bg); padding: 4px; border-radius: 10px; border: 1px solid var(--border);
     }
     .tab-btn {
-      flex: 1; padding: 8px 10px; border: none; border-radius: 7px;
-      background: transparent; color: var(--muted); font-size: 13px; font-weight: 600; cursor: pointer;
+      flex: 1; min-height: 40px; padding: 8px 10px; border: none; border-radius: 7px;
+      background: transparent; color: var(--muted); font-size: 13.5px; font-weight: 600; cursor: pointer;
     }
     .tab-btn.active { background: var(--surface-2); color: var(--text); }
-    .field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
-    .field label { font-size: 12px; font-weight: 600; color: var(--muted); }
+    .field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; min-width: 0; }
+    .field label { font-size: 12.5px; font-weight: 600; color: var(--muted); }
     .input {
-      width: 100%; padding: 11px 13px; border-radius: 10px;
+      width: 100%; min-height: 46px; padding: 11px 13px; border-radius: 10px;
       border: 1px solid var(--border); background: var(--bg); color: var(--text);
-      font-size: 14px; outline: none; transition: border-color 0.15s;
+      font-size: 16px; outline: none; transition: border-color 0.15s;
     }
     .input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
     .btn {
       display: inline-flex; align-items: center; justify-content: center; gap: 8px;
-      padding: 10px 16px; border-radius: 10px; border: 1px solid transparent;
-      font-size: 14px; font-weight: 600; cursor: pointer; transition: background 0.15s, opacity 0.15s;
+      min-height: 44px; padding: 10px 16px; border-radius: 10px; border: 1px solid transparent;
+      font-size: 14.5px; font-weight: 600; cursor: pointer; transition: background 0.15s, opacity 0.15s;
+      white-space: nowrap;
     }
     .btn-primary { background: var(--accent); color: #fff; }
     .btn-primary:hover { background: var(--accent-hover); }
@@ -105,88 +114,146 @@ export function renderPortalHtml(domain: string, inviteEnabled: boolean): string
     .btn-ghost:hover { background: #332e45; }
     .btn-danger { background: var(--red-soft); color: #ff8a97; border-color: rgba(229, 83, 101, 0.3); }
     .btn-danger:hover { background: rgba(229, 83, 101, 0.25); }
-    .btn-sm { padding: 6px 11px; font-size: 12px; border-radius: 8px; }
+    .btn-sm { min-height: 36px; padding: 7px 12px; font-size: 13px; border-radius: 8px; }
     .btn-full { width: 100%; }
     .alert {
-      padding: 10px 12px; border-radius: 10px; font-size: 13px; line-height: 1.45; margin-bottom: 14px;
+      padding: 11px 13px; border-radius: 10px; font-size: 13.5px; line-height: 1.45; margin-bottom: 14px;
     }
     .alert-err { background: var(--red-soft); color: #ff9ba6; border: 1px solid rgba(229, 83, 101, 0.35); }
     .alert-ok { background: var(--green-soft); color: #7ae9cb; border: 1px solid rgba(30, 168, 133, 0.35); }
     .auth-footer {
       margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border);
-      display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--faint);
+      display: flex; justify-content: space-between; align-items: center; font-size: 13px; color: var(--faint);
     }
 
     /* Dashboard shell */
-    .app { display: grid; grid-template-columns: 240px 1fr; min-height: 100vh; }
+    .app { display: grid; grid-template-columns: 248px minmax(0, 1fr); min-height: 100dvh; }
     .sidebar {
       background: var(--bg-sidebar); border-right: 1px solid var(--border);
       padding: 20px 14px; display: flex; flex-direction: column; gap: 18px;
     }
-    .side-brand { display: flex; align-items: center; gap: 10px; padding: 0 6px; }
+    .side-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .side-brand { display: flex; align-items: center; gap: 10px; padding: 0 4px; min-width: 0; }
     .side-brand .brand-icon { width: 32px; height: 32px; font-size: 15px; border-radius: 9px; }
-    .side-domain { font-weight: 700; font-size: 14px; line-height: 1.2; word-break: break-all; }
+    .side-brand-text { min-width: 0; }
+    .side-domain { font-weight: 700; font-size: 14px; line-height: 1.2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .side-proto { font-size: 11px; color: var(--faint); }
+    .mobile-actions { display: none; gap: 6px; flex-shrink: 0; }
     .nav { display: flex; flex-direction: column; gap: 4px; }
     .nav-item {
-      display: flex; align-items: center; justify-content: space-between;
-      padding: 9px 12px; border-radius: 9px; border: none; background: transparent;
-      color: var(--muted); font-size: 13.5px; font-weight: 500; cursor: pointer; text-align: left;
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      min-height: 42px; padding: 9px 12px; border-radius: 9px; border: none; background: transparent;
+      color: var(--muted); font-size: 14px; font-weight: 500; cursor: pointer; text-align: left;
     }
+    .nav-left { display: inline-flex; align-items: center; gap: 9px; }
+    .nav-ico { font-size: 15px; line-height: 1; opacity: 0.9; }
     .nav-item:hover { background: rgba(255, 255, 255, 0.04); color: var(--text); }
     .nav-item.active { background: var(--accent-soft); color: #c7b8ff; font-weight: 600; }
     .nav-badge { font-size: 11px; padding: 1px 7px; border-radius: 999px; background: var(--surface-2); color: var(--muted); }
     .side-bottom { margin-top: auto; display: flex; flex-direction: column; gap: 8px; padding-top: 12px; border-top: 1px solid var(--border); }
 
-    .main { padding: 28px 32px; max-width: 980px; width: 100%; }
-    .page-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 22px; flex-wrap: wrap; }
+    .main { padding: 28px 32px; max-width: 980px; width: 100%; min-width: 0; }
+    .page-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 20px; flex-wrap: wrap; }
     .page-head h2 { margin: 0; font-size: 22px; font-weight: 700; letter-spacing: -0.02em; }
-    .page-head p { margin: 3px 0 0; font-size: 13px; color: var(--muted); }
+    .page-head p { margin: 4px 0 0; font-size: 13.5px; color: var(--muted); line-height: 1.45; }
 
-    .stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 14px; margin-bottom: 22px; }
+    .stat-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 20px; }
     .stat-card {
-      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px 18px;
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; min-width: 0;
     }
-    .stat-label { font-size: 11.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--faint); }
+    .stat-label { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--faint); }
     .stat-val { font-size: 26px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
-    .stat-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+    .stat-sub { font-size: 12px; color: var(--muted); margin-top: 3px; line-height: 1.35; }
 
     .card {
       background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
-      padding: 20px; margin-bottom: 18px;
+      padding: 20px; margin-bottom: 16px; min-width: 0;
     }
-    .card h3 { margin: 0 0 12px; font-size: 15px; font-weight: 700; }
+    .card h3 { margin: 0 0 12px; font-size: 15.5px; font-weight: 700; }
     .row-form { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-end; }
-    .row-form .field { margin-bottom: 0; flex: 1; min-width: 150px; }
-    .row-form .field.narrow { flex: 0 1 110px; min-width: 90px; }
+    .row-form .field { margin-bottom: 0; flex: 1 1 180px; }
+    .row-form .field.narrow { flex: 0 1 120px; min-width: 100px; }
 
     .token-box {
       margin-top: 14px; padding: 14px; border-radius: 10px;
       background: rgba(109, 74, 255, 0.12); border: 1px solid rgba(109, 74, 255, 0.45);
     }
-    .token-box strong { display: block; font-size: 13px; color: #d5c9ff; margin-bottom: 6px; }
+    .token-box strong { display: block; font-size: 13.5px; color: #d5c9ff; margin-bottom: 6px; }
     .code-line {
       display: flex; align-items: center; justify-content: space-between; gap: 8px;
-      background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+      background: var(--bg); border: 1px solid var(--border); border-radius: 9px;
       padding: 9px 11px; font-family: var(--mono); font-size: 12.5px; color: var(--text);
-      overflow-x: auto; margin-top: 8px;
+      margin-top: 8px; min-width: 0;
     }
-    .code-line code { white-space: nowrap; }
+    .code-line code {
+      overflow-x: auto; white-space: nowrap; flex: 1; min-width: 0;
+      scrollbar-width: none; padding: 2px 0;
+    }
+    .code-line code::-webkit-scrollbar { display: none; }
+    .code-line button { flex-shrink: 0; }
 
-    table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
-    th { text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--faint); padding: 8px 10px; border-bottom: 1px solid var(--border); }
-    td { padding: 11px 10px; border-bottom: 1px solid rgba(52, 47, 70, 0.55); vertical-align: middle; }
-    tr:last-child td { border-bottom: none; }
-    .mono { font-family: var(--mono); font-size: 12.5px; }
-    .empty { color: var(--faint); font-size: 13px; padding: 14px 4px; }
+    /* Responsive list rows (desktop table-like, mobile cards) */
+    .list-table { display: flex; flex-direction: column; gap: 0; }
+    .list-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 13px 4px; border-bottom: 1px solid rgba(52, 47, 70, 0.6);
+    }
+    .list-row:last-child { border-bottom: none; padding-bottom: 4px; }
+    .list-row:first-child { padding-top: 4px; }
+    .list-info { min-width: 0; flex: 1; }
+    .list-title { font-family: var(--mono); font-size: 14px; font-weight: 600; color: var(--text); word-break: break-all; }
+    .list-meta { display: flex; flex-wrap: wrap; gap: 6px 12px; margin-top: 4px; font-size: 12.5px; color: var(--muted); }
+    .empty { color: var(--faint); font-size: 13.5px; padding: 12px 2px; margin: 0; }
     .hidden { display: none !important; }
 
+    /* Mobile layout: sticky top bar + native bottom tab bar */
     @media (max-width: 760px) {
-      .app { grid-template-columns: 1fr; }
-      .sidebar { border-right: none; border-bottom: 1px solid var(--border); padding: 14px; gap: 12px; }
-      .nav { flex-direction: row; overflow-x: auto; }
-      .side-bottom { flex-direction: row; justify-content: space-between; align-items: center; padding-top: 8px; }
-      .main { padding: 18px 14px; }
+      .auth-card { padding: 22px 18px; border-radius: 14px; }
+      .app { display: block; min-height: 100dvh; }
+      .sidebar {
+        position: sticky; top: 0; z-index: 20;
+        background: rgba(27, 24, 36, 0.92);
+        backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+        border-right: none; border-bottom: 1px solid var(--border);
+        padding: max(10px, env(safe-area-inset-top)) 14px 10px;
+        gap: 0;
+      }
+      .mobile-actions { display: flex; }
+      .side-bottom { display: none; }
+      .nav {
+        position: fixed; left: 0; right: 0; bottom: 0; z-index: 30;
+        flex-direction: row; justify-content: space-around; gap: 2px;
+        background: rgba(27, 24, 36, 0.96);
+        backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+        border-top: 1px solid var(--border);
+        padding: 6px 6px calc(6px + env(safe-area-inset-bottom));
+      }
+      .nav-item {
+        flex: 1; flex-direction: column; justify-content: center; align-items: center;
+        gap: 3px; min-height: 52px; padding: 6px 4px; border-radius: 10px;
+        font-size: 11px; position: relative; text-align: center;
+      }
+      .nav-left { flex-direction: column; gap: 3px; }
+      .nav-ico { font-size: 17px; }
+      .nav-badge {
+        position: absolute; top: 4px; right: 10%;
+        font-size: 10px; padding: 0 5px; line-height: 16px;
+        background: var(--accent); color: #fff;
+      }
+      .main { padding: 16px 14px calc(86px + env(safe-area-inset-bottom)); }
+      .page-head { margin-bottom: 16px; }
+      .page-head h2 { font-size: 20px; }
+      .page-head .btn { width: 100%; }
+      .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-bottom: 16px; }
+      .stat-card { padding: 13px; }
+      .stat-val { font-size: 24px; }
+      .card { padding: 16px 14px; margin-bottom: 14px; }
+      .row-form { flex-direction: column; align-items: stretch; gap: 12px; }
+      .row-form .field, .row-form .field.narrow { flex: 1 1 auto; min-width: 0; width: 100%; }
+      .row-form button[type="submit"] { width: 100%; }
+      .list-row { flex-direction: column; align-items: stretch; gap: 10px; padding: 14px 0; }
+      .list-row .btn { width: 100%; min-height: 40px; }
+      .code-line { padding: 8px 10px; font-size: 12px; }
     }
   </style>
 </head>
@@ -240,18 +307,24 @@ export function renderPortalHtml(domain: string, inviteEnabled: boolean): string
   <!-- Admin Dashboard View -->
   <div id="app-view" class="app hidden">
     <aside class="sidebar">
-      <div class="side-brand">
-        <div class="brand-icon" aria-hidden="true">✉</div>
-        <div>
-          <div class="side-domain">${d}</div>
-          <div class="side-proto">mailmaxxing/0.2 · Workers</div>
+      <div class="side-top">
+        <div class="side-brand">
+          <div class="brand-icon" aria-hidden="true">✉</div>
+          <div class="side-brand-text">
+            <div class="side-domain">${d}</div>
+            <div class="side-proto">mailmaxxing/0.2 · Workers</div>
+          </div>
+        </div>
+        <div class="mobile-actions">
+          <button id="refresh-btn-m" type="button" class="btn btn-ghost btn-sm" aria-label="Refresh">↻</button>
+          <button id="signout-btn-m" type="button" class="btn btn-ghost btn-sm">Sign out</button>
         </div>
       </div>
       <nav class="nav" aria-label="Admin sections">
-        <button type="button" class="nav-item active" data-section="overview">Overview</button>
-        <button type="button" class="nav-item" data-section="accounts">Accounts <span id="nav-acct-count" class="nav-badge">0</span></button>
-        <button type="button" class="nav-item" data-section="blocks">Blocked Domains <span id="nav-block-count" class="nav-badge">0</span></button>
-        <button type="button" class="nav-item" data-section="connect">Connect mmx</button>
+        <button type="button" class="nav-item active" data-section="overview"><span class="nav-left"><span class="nav-ico" aria-hidden="true">◉</span><span>Overview</span></span></button>
+        <button type="button" class="nav-item" data-section="accounts"><span class="nav-left"><span class="nav-ico" aria-hidden="true">◎</span><span>Accounts</span></span><span id="nav-acct-count" class="nav-badge">0</span></button>
+        <button type="button" class="nav-item" data-section="blocks"><span class="nav-left"><span class="nav-ico" aria-hidden="true">⊘</span><span>Blocks</span></span><span id="nav-block-count" class="nav-badge">0</span></button>
+        <button type="button" class="nav-item" data-section="connect"><span class="nav-left"><span class="nav-ico" aria-hidden="true">⌘</span><span>Connect</span></span></button>
       </nav>
       <div class="side-bottom">
         <button id="refresh-btn" type="button" class="btn btn-ghost btn-sm">Refresh</button>
@@ -458,24 +531,24 @@ export const PORTAL_JS = `(() => {
     if (!acctRows.length) {
       $('accounts-table-wrap').innerHTML = '<p class="empty">No accounts yet. Mint one above.</p>';
     } else {
-      $('accounts-table-wrap').innerHTML =
-        '<table><thead><tr><th>Account</th><th>Agents</th><th>Sends / day</th><th>Tokens</th><th></th></tr></thead><tbody>' +
+      $('accounts-table-wrap').innerHTML = '<div class="list-table">' +
         acctRows.map(a =>
-          '<tr><td class="mono">' + esc(a.name) + '</td><td>' + a.agents + ' / ' + a.maxAgents + '</td><td>' + a.sendsPerDay + '</td><td>' + a.tokens + '</td>' +
-          '<td style="text-align:right"><button type="button" class="btn btn-danger btn-sm" data-revoke="' + esc(a.name) + '">Revoke tokens</button></td></tr>'
-        ).join('') + '</tbody></table>';
+          '<div class="list-row"><div class="list-info"><div class="list-title">' + esc(a.name) + '</div>' +
+          '<div class="list-meta"><span>Agents: ' + a.agents + '/' + a.maxAgents + '</span><span>' + a.sendsPerDay + '/day</span><span>' + a.tokens + ' token' + (a.tokens === 1 ? '' : 's') + '</span></div></div>' +
+          '<button type="button" class="btn btn-danger btn-sm" data-revoke="' + esc(a.name) + '">Revoke tokens</button></div>'
+        ).join('') + '</div>';
     }
 
     const blkRows = blocks.blockedDomains || [];
     if (!blkRows.length) {
       $('blocks-table-wrap').innerHTML = '<p class="empty">No blocked domains.</p>';
     } else {
-      $('blocks-table-wrap').innerHTML =
-        '<table><thead><tr><th>Domain</th><th>Reason</th><th></th></tr></thead><tbody>' +
+      $('blocks-table-wrap').innerHTML = '<div class="list-table">' +
         blkRows.map(b =>
-          '<tr><td class="mono">' + esc(b.domain) + '</td><td>' + esc(b.reason || '—') + '</td>' +
-          '<td style="text-align:right"><button type="button" class="btn btn-ghost btn-sm" data-unblock="' + esc(b.domain) + '">Unblock</button></td></tr>'
-        ).join('') + '</tbody></table>';
+          '<div class="list-row"><div class="list-info"><div class="list-title">' + esc(b.domain) + '</div>' +
+          '<div class="list-meta"><span>' + esc(b.reason || 'No reason provided') + '</span></div></div>' +
+          '<button type="button" class="btn btn-ghost btn-sm" data-unblock="' + esc(b.domain) + '">Unblock</button></div>'
+        ).join('') + '</div>';
     }
   }
 
@@ -545,12 +618,16 @@ export const PORTAL_JS = `(() => {
     btn.addEventListener('click', () => switchSection(btn.dataset.section));
   });
   $('quick-new-acct').addEventListener('click', () => { switchSection('accounts'); $('acct-name').focus(); });
-  $('refresh-btn').addEventListener('click', () => refreshAll().then(() => showDashAlert('Refreshed.', true)).catch(e => showDashAlert(e.message, false)));
-  $('signout-btn').addEventListener('click', async () => {
+  const doRefresh = () => refreshAll().then(() => showDashAlert('Refreshed.', true)).catch(e => showDashAlert(e.message, false));
+  const doSignout = async () => {
     await fetch('/v0/admin/session', { method: 'DELETE', credentials: 'same-origin' }).catch(() => {});
     $('app-view').classList.add('hidden');
     $('auth-view').classList.remove('hidden');
-  });
+  };
+  $('refresh-btn').addEventListener('click', doRefresh);
+  $('refresh-btn-m').addEventListener('click', doRefresh);
+  $('signout-btn').addEventListener('click', doSignout);
+  $('signout-btn-m').addEventListener('click', doSignout);
 
   // Create account
   $('create-acct-form').addEventListener('submit', async (e) => {
