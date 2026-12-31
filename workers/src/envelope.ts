@@ -4,7 +4,8 @@ import { fromBase64Url, isValidXWingPublicKey, verifyEd25519 } from './crypto'
 export const PROTOCOL_VERSION = 'mailmaxxing/0.2'
 export const MAX_ENVELOPE_BYTES = 65536
 export const MAX_CONTACT_ENVELOPE_BYTES = 6144
-export const MAX_FEDERATION_BODY_BYTES = 70000
+export const MAX_FEDERATION_BODY_BYTES = 76000
+export const MLDSA65_SIGNATURE_BYTES = 3309
 export const MAX_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000
 export const MAX_CLIENT_CLOCK_SKEW_MS = 10 * 60 * 1000
 export const MAX_FEDERATION_SKEW_MS = 5 * 60 * 1000
@@ -27,6 +28,7 @@ export interface ParsedAddress {
 export interface WireEnvelope {
   envelope: string
   signature: string
+  pqSignature?: string
 }
 
 export interface ParsedEnvelope {
@@ -291,8 +293,22 @@ export function parseWireEnvelope(wire: unknown): { wire?: WireEnvelope; envelop
     }
   }
 
+  let pqSignature: string | undefined
+  if (w.pqSignature !== undefined) {
+    if (typeof w.pqSignature !== 'string') {
+      return { status: 400, error: 'pqSignature must be a base64url string' }
+    }
+    const pqRaw = fromBase64Url(w.pqSignature)
+    if (!pqRaw || pqRaw.length !== MLDSA65_SIGNATURE_BYTES) {
+      return { status: 400, error: `pqSignature must be base64url of ${MLDSA65_SIGNATURE_BYTES} bytes (ML-DSA-65)` }
+    }
+    pqSignature = w.pqSignature
+  }
+
   return {
-    wire: { envelope: w.envelope, signature: w.signature },
+    wire: pqSignature
+      ? { envelope: w.envelope, signature: w.signature, pqSignature }
+      : { envelope: w.envelope, signature: w.signature },
     envelope: {
       v: 1,
       id: obj.id,
@@ -315,5 +331,8 @@ export async function verifyEnvelopeSignature(wire: WireEnvelope, publicKey: str
 }
 
 export function federationBodyBytes(wire: WireEnvelope): Uint8Array {
-  return textEncoder.encode(JSON.stringify({ envelope: wire.envelope, signature: wire.signature }))
+  const body = wire.pqSignature
+    ? { envelope: wire.envelope, signature: wire.signature, pqSignature: wire.pqSignature }
+    : { envelope: wire.envelope, signature: wire.signature }
+  return textEncoder.encode(JSON.stringify(body))
 }

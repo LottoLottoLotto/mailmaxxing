@@ -19,7 +19,7 @@ const (
 	MaxContactEnvelopeBytes = 6144
 	// MaxKnockNoteRunes bounds the plaintext length of an optional encrypted intro note on a knock.
 	MaxKnockNoteRunes = 280
-	MaxFederationBody       = 70000
+	MaxFederationBody       = 76000
 	MaxLifetime             = 7 * 24 * time.Hour
 	MaxClientClockSkew      = 10 * time.Minute
 	MaxFederationSkew       = 5 * time.Minute
@@ -188,9 +188,11 @@ type Envelope struct {
 }
 
 // Wire is the transmitted form of an envelope (SPEC §5.1).
+// PQSignature is an optional FIPS 204 ML-DSA-65 signature over Envelope for hybrid PQ authentication.
 type Wire struct {
-	Envelope  string `json:"envelope"`
-	Signature string `json:"signature"`
+	Envelope    string `json:"envelope"`
+	Signature   string `json:"signature"`
+	PQSignature string `json:"pqSignature,omitempty"`
 }
 
 // Seal serializes env and signs the bytes with the sender's key. A message must already
