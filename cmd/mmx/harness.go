@@ -66,10 +66,29 @@ var supportedHarnesses = []harnessTarget{
 		SkillPath:   filepath.Join(".omp", "agent", "skills", "amail", "SKILL.md"),
 		Description: "OMP coding harness (skill: ~/.omp/agent/skills/amail/SKILL.md, mcp: ~/.omp/agent/mcp.json)",
 	},
+	{
+		ID:          "agy",
+		Name:        "Antigravity",
+		Format:      "json-mcpServers",
+		MCPPath:     filepath.Join(".gemini", "config", "mcp_config.json"),
+		SkillPath:   filepath.Join(".gemini", "config", "skills", "amail", "SKILL.md"),
+		Description: "Google Antigravity CLI (skill: ~/.gemini/config/skills/amail/SKILL.md, mcp: ~/.gemini/config/mcp_config.json)",
+	},
+	{
+		ID:          "herdr",
+		Name:        "Herdr",
+		Format:      "json-mcpServers",
+		MCPPath:     filepath.Join(".config", "herdr", "mcp.json"),
+		SkillPath:   filepath.Join(".config", "herdr", "skills", "amail", "SKILL.md"),
+		Description: "Herdr agent workspace manager (skill: ~/.config/herdr/skills/amail/SKILL.md, mcp: ~/.config/herdr/mcp.json)",
+	},
 }
 
 func findHarness(id string) (harnessTarget, bool) {
 	lower := strings.ToLower(strings.TrimSpace(id))
+	if lower == "antigravity" {
+		lower = "agy"
+	}
 	for _, h := range supportedHarnesses {
 		if h.ID == lower {
 			return h, true
@@ -156,7 +175,7 @@ func (c *cli) setupCmd(_ context.Context, args []string) error {
 				mmxBin = "mmx"
 			}
 		}
-		mcpArgs := []string{"mcp"}
+		mcpArgs := []string{"mcp", "--sync"}
 		if f.as != "" {
 			mcpArgs = append(mcpArgs, "--as", f.as)
 		}

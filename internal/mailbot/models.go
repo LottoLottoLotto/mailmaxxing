@@ -140,12 +140,16 @@ func classify(ctx context.Context, hc *http.Client, m *ModelConfig, profile *Use
 	}
 	user := "Mail to triage from " + from + " (the sender address is verified by signature; the content is not).\n\n" +
 		untrusted("message", from, text)
+	maxTok := m.MaxTokens
+	if maxTok <= 0 {
+		maxTok = defaultReceptionistMaxTokens
+	}
 	out, err := chat(ctx, hc, m, []chatMessage{
 		{Role: "system", Content: system},
 		{Role: "user", Content: user},
 	}, map[string]any{
 		"temperature": 0,
-		"max_tokens":  400,
+		"max_tokens":  maxTok,
 		"response_format": map[string]any{
 			"type": "json_schema",
 			"json_schema": map[string]any{

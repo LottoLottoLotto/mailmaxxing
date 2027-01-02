@@ -287,25 +287,24 @@ func TestReceptionistCannotRaiseRoute(t *testing.T) {
 	f.models.setReception(func(w http.ResponseWriter, r *http.Request) {
 		completion(w, `{"route":"escalate","topic":"request","urgency":3,"question":"Can we meet Tuesday?"}`)
 	})
-	msg := f.message("Can we meet Tuesday?", protocol.AudienceAgent)
+	_ = f.message("Can we meet Tuesday?", protocol.AudienceAgent)
 
-	if r := f.only(f.sync()); r.Action != LogAnswered {
-		t.Fatalf("action %q (%s), want answered", r.Action, r.Note)
+	// An escalate (action/commitment) request from a contact capped at answer must drop to
+	// notify without invoking the answer model or creating an approval.
+	if r := f.only(f.sync()); r.Action != LogNotify {
+		t.Fatalf("action %q (%s), want notify", r.Action, r.Note)
 	}
-	sent := f.sentTo()
-	if len(sent) != 1 {
-		t.Fatalf("want one reply, got %d", len(sent))
+	if sent := f.sentTo(); len(sent) != 0 {
+		t.Fatalf("want no auto-reply on action request from answer-capped contact, got %d", len(sent))
 	}
-	reply := sent[0]
-	if reply.Kind != protocol.KindMessage || reply.body.ThreadID != msg.body.ThreadID || reply.body.InReplyTo != msg.ID ||
-		reply.body.Audience != protocol.AudienceAgent || reply.body.Message.Role != protocol.RoleAgent || reply.body.Text() != "Tuesday at 3pm works." {
-		t.Fatalf("bad reply: %+v", reply)
+	if calls := f.models.calls("answerer"); len(calls) != 0 {
+		t.Fatalf("answer model should not be invoked on escalate request from answer-capped contact")
 	}
 	if aps, _ := f.agent().Store.Approvals(); len(aps) != 0 {
 		t.Fatalf("escalation created an approval for a contact capped at answer: %+v", aps)
 	}
 	e := f.lastLog()
-	if e.Type != LogAnswered || e.Reply != "Tuesday at 3pm works." || e.ReplyID != reply.ID || e.Topic != "request" {
+	if e.Type != LogNotify || e.Reply != "" || e.Topic != "request" {
 		t.Fatalf("log entry: %+v", e)
 	}
 

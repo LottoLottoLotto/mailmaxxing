@@ -44,13 +44,21 @@ func (h harness) json(v any, args ...string) {
 	}
 }
 
+func newTestHarness(t *testing.T) harness {
+	t.Helper()
+	for _, k := range codingAgentEnvVars {
+		t.Setenv(k, "")
+	}
+	return harness{t}
+}
+
 func TestContactFlowAndMail(t *testing.T) {
 	srv := clienttest.New("tok")
 	defer srv.Close()
 	t.Setenv(mailbot.HomeEnv, t.TempDir())
 	t.Setenv(client.InsecureEnv, srv.Domain)
 	t.Setenv(TokenEnv, "")
-	h := harness{t}
+	h := newTestHarness(t)
 	alice, bob := srv.Address("alice"), srv.Address("bob")
 
 	if _, _, code := h.run("", "login", srv.Domain, "--token", "wrong"); code != 1 {
@@ -210,7 +218,7 @@ func TestRemoteTextCannotDriveTheTerminal(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, "mailbot.json"), []byte(`{"escalate": {"command": ["true"]}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	h := harness{t}
+	h := newTestHarness(t)
 	alice, bob := srv.Address("alice"), srv.Address("bob")
 	h.ok("login", srv.Domain)
 	h.ok("init", alice)

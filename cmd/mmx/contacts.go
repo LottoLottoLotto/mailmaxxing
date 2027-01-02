@@ -77,7 +77,11 @@ func (c *cli) requests(ctx context.Context, args []string) error {
 func (c *cli) accept(ctx context.Context, args []string) error {
 	f := c.flags()
 	route := f.String("route", mailbot.RouteNotify, "how to handle mail from this contact: notify, answer or escalate")
+	confirmHuman := f.Bool("confirm-human", false, "confirm explicit human approval when running inside an agent harness")
 	if err := c.parse(f, args, 1, 1); err != nil {
+		return err
+	}
+	if err := requireHumanOperator("accept", *confirmHuman); err != nil {
 		return err
 	}
 	a, err := c.agent(f)
@@ -259,7 +263,11 @@ func (c *cli) unblock(ctx context.Context, args []string) error {
 
 func (c *cli) trust(ctx context.Context, args []string) error {
 	f := c.flags()
+	confirmHuman := f.Bool("confirm-human", false, "confirm explicit human approval when running inside an agent harness")
 	if err := c.parse(f, args, 1, 1); err != nil {
+		return err
+	}
+	if err := requireHumanOperator("trust", *confirmHuman); err != nil {
 		return err
 	}
 	b, err := c.bot(f)

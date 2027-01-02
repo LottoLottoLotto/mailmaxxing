@@ -61,7 +61,7 @@ const RESERVED_NAMES = new Set([
   'support', 'security', 'admin', 'administrator', 'root', 'postmaster', 'abuse', 'billing', 'help',
   'hostmaster', 'webmaster', 'noreply', 'no-reply', 'mailer-daemon', 'system', 'official', 'staff',
   'team', 'founder', 'ceo', 'cto', 'ops', 'info', 'contact', 'sales', 'press', 'legal', 'privacy',
-  'status', 'mail', 'amail', 'mmx', 'mmxd', 'localmaxxing', 'mailmaxxing',
+  'status', 'mail', 'amail', 'mmx', 'mmxd', 'localmaxxing', 'mailmaxxing', 'notices', 'alerts', 'notifications',
 ])
 
 const RETRY_DELAYS_MS = [15_000, 60_000, 5 * 60_000, 15 * 60_000, 60 * 60_000]

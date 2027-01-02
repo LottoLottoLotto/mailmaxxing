@@ -22,10 +22,11 @@ import (
 
 // Bot runs the pipeline for one agent.
 type Bot struct {
-	Agent  *Agent
-	Config Config
-	Models *http.Client // for model endpoints; nil uses a plain client (timeouts come from Config)
-	Stderr io.Writer    // the escalate command's stderr; nil is os.Stderr
+	Agent   *Agent
+	Config  Config
+	Models  *http.Client                 // for model endpoints; nil uses a plain client (timeouts come from Config)
+	Stderr  io.Writer                    // the escalate command's stderr; nil is os.Stderr
+	OnEntry func(Entry, UnreadSummary)   // optional local callback fired when an entry is appended (e.g. MCP live push)
 }
 
 // Result says what the pipeline did with one inbox item.
@@ -183,7 +184,12 @@ func (b *Bot) handle(ctx context.Context, item protocol.InboxItem, replay bool) 
 		d.content, d.invalid = env.Decrypt(a.EncKey)
 	}
 
-	var pending *job
+	var (
+		pending    *job
+		logged     *Entry
+		unread     UnreadSummary
+		actionable bool
+	)
 	err = a.Store.Update(now, func(s *State) error {
 		if !replay && s.Seen.Has(env.From, env.ID) {
 			res.Action = ActionDuplicate
@@ -204,9 +210,20 @@ func (b *Bot) handle(ctx context.Context, item protocol.InboxItem, replay bool) 
 		}
 		s.Seen.Add(env.From, env.ID, env.ExpiresAt)
 		res.Action, res.Note = entry.Type, entry.Note
+		aps, _ := a.Store.Approvals()
+		unread, actionable, _ = a.Store.RecordUnread(b.Config.HomeDir(), a.Address.String(), entry, len(s.Requests), len(aps), now)
+		logged = &entry
 		return nil
 	})
 	if err != nil || pending == nil {
+		if err == nil && logged != nil {
+			if actionable {
+				b.fireNotify(ctx, *logged, unread)
+			}
+			if b.OnEntry != nil {
+				b.OnEntry(*logged, unread)
+			}
+		}
 		return res, err
 	}
 
@@ -214,7 +231,8 @@ func (b *Bot) handle(ctx context.Context, item protocol.InboxItem, replay bool) 
 	if err != nil {
 		return res, err
 	}
-	err = a.Store.Update(a.now(), func(s *State) error {
+	now2 := a.now()
+	err = a.Store.Update(now2, func(s *State) error {
 		if err := a.Store.AppendLog(entry); err != nil {
 			return err
 		}
@@ -222,8 +240,18 @@ func (b *Bot) handle(ctx context.Context, item protocol.InboxItem, replay bool) 
 		if reply != nil {
 			s.Seen.AddAutoReply(reply.Envelope.ID, reply.Envelope.ExpiresAt)
 		}
+		aps, _ := a.Store.Approvals()
+		unread, actionable, _ = a.Store.RecordUnread(b.Config.HomeDir(), a.Address.String(), entry, len(s.Requests), len(aps), now2)
 		return nil
 	})
+	if err == nil {
+		if actionable {
+			b.fireNotify(ctx, entry, unread)
+		}
+		if b.OnEntry != nil {
+			b.OnEntry(entry, unread)
+		}
+	}
 	res.Action, res.Note = entry.Type, entry.Note
 	return res, err
 }
@@ -346,6 +374,11 @@ func (b *Bot) route(ctx context.Context, j *job) (Entry, *Sent, error) {
 		}
 		triage = &t
 		e.Topic, e.Urgency, e.Question = t.Topic, t.Urgency, t.Question
+		if t.Route == RouteEscalate && j.max == RouteAnswer {
+			// Action/commitment/credential demands from an answer-only contact must not
+			// invoke the answer LLM or auto-reply; drop straight to notify.
+			return notify("action request from answer-only contact; not auto-answered")
+		}
 		route = minRoute(t.Route, j.max)
 	}
 
@@ -436,8 +469,68 @@ type escalateInput struct {
 	Text      string `json:"text"`
 }
 
+type escalateJSONOutput struct {
+	Reply   string `json:"reply"`
+	NoReply bool   `json:"noReply"`
+}
+
+func resolveEscalateReply(mode, fileText, stdoutText string, fileWritten bool, stderr io.Writer, cmdName string) (reply string, sendReply bool, err error) {
+	switch mode {
+	case ReplyModeNone:
+		if stdoutText != "" && stderr != nil {
+			fmt.Fprintln(stderr, stdoutText)
+		}
+		return "", false, nil
+	case ReplyModeFile:
+		if stdoutText != "" && stderr != nil {
+			fmt.Fprintln(stderr, stdoutText)
+		}
+		if !fileWritten || fileText == "" {
+			return "", false, fmt.Errorf("escalate command %q (replyMode=file) wrote nothing to $MMX_REPLY_FILE; no reply sent", cmdName)
+		}
+		return fileText, true, nil
+	case ReplyModeJSON:
+		var parsed escalateJSONOutput
+		if jerr := json.Unmarshal([]byte(stdoutText), &parsed); jerr != nil {
+			return "", false, fmt.Errorf("escalate command %q (replyMode=json) did not write valid JSON {\"reply\":\"...\"}: %w", cmdName, jerr)
+		}
+		if parsed.NoReply || strings.TrimSpace(parsed.Reply) == "" {
+			return "", false, nil
+		}
+		return strings.TrimSpace(parsed.Reply), true, nil
+	default: // "" or ReplyModeAuto
+		if fileWritten && fileText != "" {
+			if stdoutText != "" && stderr != nil {
+				fmt.Fprintln(stderr, stdoutText)
+			}
+			return fileText, true, nil
+		}
+		if strings.HasPrefix(stdoutText, "{") && strings.HasSuffix(stdoutText, "}") {
+			var parsed escalateJSONOutput
+			dec := json.NewDecoder(strings.NewReader(stdoutText))
+			dec.DisallowUnknownFields()
+			if dec.Decode(&parsed) == nil && !dec.More() {
+				if parsed.NoReply || strings.TrimSpace(parsed.Reply) == "" {
+					return "", false, nil
+				}
+				return strings.TrimSpace(parsed.Reply), true, nil
+			}
+		}
+		if stdoutText == "" {
+			return "", false, fmt.Errorf("escalate command %q printed nothing; no reply sent", cmdName)
+		}
+		if HasCrashTrace(stdoutText) {
+			return "", false, fmt.Errorf("escalate command %q emitted a runtime crash trace on stdout; refusing to email it to %s", cmdName, "sender")
+		}
+		if hits := ScanSensitiveText(stdoutText); len(hits) > 0 {
+			return "", false, fmt.Errorf("escalate command %q emitted sensitive material (%v) on stdout; write explicit replies to $MMX_REPLY_FILE instead", cmdName, hits)
+		}
+		return stdoutText, true, nil
+	}
+}
+
 // Approve runs escalate.command for an approval and sends its output, encrypted, as the
-// reply.
+// reply (unless replyMode=none or JSON {"noReply":true} suppresses the outgoing message).
 func (b *Bot) Approve(ctx context.Context, id string) (Sent, error) {
 	a := b.Agent
 	ap, err := a.Store.FindApproval(id)
@@ -453,19 +546,50 @@ func (b *Bot) Approve(ctx context.Context, id string) (Sent, error) {
 	if err != nil {
 		return Sent{}, err
 	}
+	replyTmp, err := os.CreateTemp("", "mmx-reply-*.txt")
+	if err != nil {
+		return Sent{}, err
+	}
+	replyPath := replyTmp.Name()
+	_ = replyTmp.Chmod(0o600)
+	_ = replyTmp.Close()
+	defer os.Remove(replyPath)
+
 	argv := b.Config.Escalate.Command
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	var out bytes.Buffer
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = bytes.NewReader(input), &out, b.Stderr
-	if cmd.Stderr == nil {
-		cmd.Stderr = os.Stderr
+	stderr := b.Stderr
+	if stderr == nil {
+		stderr = os.Stderr
 	}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = bytes.NewReader(input), &out, stderr
+	cmd.Env = append(os.Environ(),
+		"MMX_REPLY_FILE="+replyPath,
+		"MMX_APPROVAL_ID="+ap.ID,
+		"MMX_FROM="+ap.From,
+		"MMX_THREAD_ID="+ap.ThreadID,
+		"MMX_TOPIC="+ap.Topic,
+	)
 	if err := cmd.Run(); err != nil {
 		return Sent{}, fmt.Errorf("escalate command %q: %w", argv[0], err)
 	}
-	text := strings.TrimSpace(out.String())
-	if text == "" {
-		return Sent{}, fmt.Errorf("escalate command %q printed nothing; no reply sent", argv[0])
+	rawReplyFile, fileErr := os.ReadFile(replyPath)
+	fileText := strings.TrimSpace(string(rawReplyFile))
+	fileWritten := fileErr == nil && len(rawReplyFile) > 0
+
+	text, sendReply, err := resolveEscalateReply(b.Config.Escalate.ReplyMode, fileText, strings.TrimSpace(out.String()), fileWritten, stderr, argv[0])
+	if err != nil {
+		return Sent{}, err
+	}
+	if !sendReply {
+		err = a.Store.AppendLog(Entry{
+			Time: a.now(), Type: LogApproved, From: ap.From, ID: ap.MessageID, ThreadID: ap.ThreadID,
+			Approval: ap.ID, Note: "approved (no reply sent)",
+		})
+		if err != nil {
+			return Sent{}, err
+		}
+		return Sent{}, a.Store.DeleteApproval(ap.ID)
 	}
 	reply, err := a.Send(ctx, ap.From, text, SendOptions{ThreadID: ap.ThreadID, InReplyTo: ap.MessageID, Role: protocol.RoleAgent})
 	if err != nil {

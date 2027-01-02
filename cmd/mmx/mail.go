@@ -72,9 +72,32 @@ func (c *cli) status(ctx context.Context, args []string) error {
 	return nil
 }
 
+func applyNotifyFlags(cfg *mailbot.Config, onNotify, wakeHerdr string, herdrToast bool) {
+	onNotify = strings.TrimSpace(onNotify)
+	wakeHerdr = strings.TrimSpace(wakeHerdr)
+	if onNotify == "" && wakeHerdr == "" && !herdrToast {
+		return
+	}
+	if cfg.Notify == nil {
+		cfg.Notify = &mailbot.NotifyConfig{}
+	}
+	if onNotify != "" {
+		cfg.Notify.Command = []string{"sh", "-c", onNotify}
+	}
+	if wakeHerdr != "" {
+		cfg.Notify.HerdrAgent = wakeHerdr
+	}
+	if herdrToast {
+		cfg.Notify.HerdrToast = true
+	}
+}
+
 func (c *cli) sync(ctx context.Context, args []string) error {
 	f := c.flags()
 	wait := f.Int("wait", 0, fmt.Sprintf("seconds to wait for new mail (0-%d)", client.MaxWait))
+	onNotify := f.String("on-notify", "", "shell command to invoke with safe MMX_EVENT_* env vars when actionable mail arrives")
+	wakeHerdr := f.String("wake-herdr", "", "Herdr agent pane target to wake when actionable mail arrives")
+	herdrToast := f.Bool("herdr-toast", false, "show a Herdr desktop/workspace notification when actionable mail arrives")
 	if err := c.parse(f, args, 0, 0); err != nil {
 		return err
 	}
@@ -85,6 +108,7 @@ func (c *cli) sync(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	applyNotifyFlags(&b.Config, *onNotify, *wakeHerdr, *herdrToast)
 	results, err := b.Sync(ctx, *wait)
 	if f.json {
 		if results == nil {
@@ -106,6 +130,9 @@ func (c *cli) sync(ctx context.Context, args []string) error {
 
 func (c *cli) serve(ctx context.Context, args []string) error {
 	f := c.flags()
+	onNotify := f.String("on-notify", "", "shell command to invoke with safe MMX_EVENT_* env vars when actionable mail arrives")
+	wakeHerdr := f.String("wake-herdr", "", "Herdr agent pane target to wake when actionable mail arrives")
+	herdrToast := f.Bool("herdr-toast", false, "show a Herdr desktop/workspace notification when actionable mail arrives")
 	if err := c.parse(f, args, 0, 0); err != nil {
 		return err
 	}
@@ -113,6 +140,7 @@ func (c *cli) serve(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	applyNotifyFlags(&b.Config, *onNotify, *wakeHerdr, *herdrToast)
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	fmt.Fprintf(c.stderr, "mmx: serving %s (Ctrl-C to stop)\n", b.Agent.Address)
@@ -145,6 +173,8 @@ func (c *cli) printResult(r mailbot.Result) {
 func (c *cli) log(ctx context.Context, args []string) error {
 	f := c.flags()
 	n := f.Int("n", 20, "number of entries to show (0: all)")
+	ack := f.Bool("ack", false, "reset the unread mail counter in unread.json after reading")
+	unreadOnly := f.Bool("unread", false, "show only the safe unread summary badge (unread.json)")
 	if err := c.parse(f, args, 0, 0); err != nil {
 		return err
 	}
@@ -152,9 +182,30 @@ func (c *cli) log(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	if *unreadOnly {
+		u, err := a.Store.ReadUnread(a.Address.String())
+		if err != nil {
+			return err
+		}
+		if *ack {
+			u, err = a.Store.AckUnread(c.home.Dir, a.Address.String(), a.Now())
+			if err != nil {
+				return err
+			}
+		}
+		if f.json {
+			return c.printJSON(u)
+		}
+		fmt.Fprintf(c.stdout, "%s: %d unread (max urgency %d, %d pending knocks, %d pending approvals)\n",
+			u.Agent, u.UnreadCount, u.MaxUrgency, u.PendingKnocks, u.PendingApprovals)
+		return nil
+	}
 	entries, err := a.Store.ReadLog(*n)
 	if err != nil {
 		return err
+	}
+	if *ack {
+		_, _ = a.Store.AckUnread(c.home.Dir, a.Address.String(), a.Now())
 	}
 	if f.json {
 		if entries == nil {
@@ -252,7 +303,11 @@ func (c *cli) approvals(ctx context.Context, args []string) error {
 
 func (c *cli) approve(ctx context.Context, args []string) error {
 	f := c.flags()
+	confirmHuman := f.Bool("confirm-human", false, "confirm explicit human approval when running inside an agent harness")
 	if err := c.parse(f, args, 1, 1); err != nil {
+		return err
+	}
+	if err := requireHumanOperator("approve", *confirmHuman); err != nil {
 		return err
 	}
 	b, err := c.bot(f)

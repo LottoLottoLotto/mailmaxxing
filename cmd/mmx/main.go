@@ -52,8 +52,8 @@ var commands = map[string]command{
 	"update":      {"update [--dry-run] [--version TAG]", "download and install the latest mmx release (SHA-256 verified)", (*cli).updateCmd},
 	"admin":       {"admin <stats|account|domain> [--domain D] [--admin-token T]", "manage a remote mailmaxxing server (e.g. Cloudflare Workers)", (*cli).adminCmd},
 	"bot":         {"bot <init|show> [--url URL] [--receptionist M] [--answer M]", "auto-detect local emx / OpenAI-compatible models and configure mailbot.json", (*cli).botCmd},
-	"mcp":         {"mcp [--as ADDRESS]", "run the stdio MCP server exposing AMail tools to coding agent harnesses", (*cli).mcpCmd},
-	"setup":       {"setup <claude-code|codex|cursor|opencode|omp> [--apply] [--uninstall]", "wire mmx mcp into popular coding agent harnesses", (*cli).setupCmd},
+	"mcp":         {"mcp [--sync] [--as ADDRESS]", "run the stdio MCP server exposing AMail tools and live inbox resources", (*cli).mcpCmd},
+	"setup":       {"setup <claude-code|codex|cursor|opencode|omp|agy|herdr> [--apply] [--uninstall]", "install AMail skill and/or MCP into coding agent harnesses", (*cli).setupCmd},
 }
 
 func main() {

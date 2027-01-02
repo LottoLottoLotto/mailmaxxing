@@ -227,8 +227,9 @@ The route is the most a contact's mail may do. When a receptionist model is conf
 the message and proposes a route; the pipeline takes the lower of the two (notify < answer <
 escalate). The model can only lower it, never raise it ([SPEC §10.2](../SPEC.md)), because the
 model reads text written by the sender: whatever that text says, it cannot buy more than you
-granted. A contact on `answer` whose message the receptionist calls `escalate` is answered; a
-contact on `escalate` whose message it calls `notify` only notifies you.
+granted. A contact on `answer` whose message the receptionist calls `escalate` (an action or
+commitment request) drops straight to `notify` without invoking the answer model; a contact on
+`escalate` whose message it calls `notify` only notifies you.
 
 Whenever the pipeline cannot decide, the message goes to you as `notify`: a receptionist error,
 timeout, invalid JSON or unknown value; an answer model failure; a reply that could not be sent;
